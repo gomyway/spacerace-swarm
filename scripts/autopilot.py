@@ -58,7 +58,7 @@ sys.path.insert(0, os.path.join(ROOT, 'scripts'))
 import profit_watch as pw  # noqa: E402
 import preflight  # noqa: E402  Leo's rule takes its window thresholds from the launch gate itself
 
-CASH_FLOOR = 1_500_000
+CASH_FLOOR = int(os.environ.get('SPACERACE_CASH_FLOOR', '800000'))  # Alan 15:29 PT: $800k (was $1.5M), env override
 MAX_SPEND_FRAC = 0.30
 DRAWDOWN_STOP = 0.10          # NEV 10 % below its peak -> defend
 MIN_EDGE = 25_000             # appraisal must beat model noise
