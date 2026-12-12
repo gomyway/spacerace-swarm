@@ -23,7 +23,7 @@ LAT = -30.955               # earth_woomera
 DEST = 'leo_return'         # 400 km, 51.64 deg, market hub
 DEST_INC = 51.64
 # Starter Lifter tanks: S1 410 t methalox (78% LOX), S2 110 t hydrolox (85.7% LOX) => 414.1 LOX, 90.2 LCH4, 15.7 LH2.
-FUEL = {'lox': 415.0, 'lch4': 91.0, 'lh2': 16.0}
+FUEL = {'lox': 414.0, 'lch4': 90.2, 'lh2': 15.7}  # tank cap 520 t; 522 t was refused
 
 
 def token():
