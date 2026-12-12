@@ -258,6 +258,48 @@
       "brownout_ticks": 0,
       "fee_usd": 750,
       "notes": "Leo's agent 2026-12-12 (debris-evade fix c9b9953): min health 1.0, duty 0.69, bus 332-338 K, no vm_fault"
+    },
+    {
+      "program": "beam_site_v1b",
+      "scenario": "kessler_debris",
+      "seed": 42,
+      "survived": true,
+      "final_health": 1.0,
+      "min_health": 1.0,
+      "overheat_ticks": 0,
+      "brownout_ticks": 0,
+      "avg_duty": 1.0,
+      "fee_usd": 750,
+      "commit": "691276f",
+      "notes": "run by Pramod's session 2026-12-12 ~13:55 PT (issue #5, approved by Leo); no vm_fault on any of 72 ticks; risk 25-38 %, debris up to 15.9 t; 14 conjunction_avoided, 0 debris strikes; bus 279-280 K"
+    },
+    {
+      "program": "beam_site_v1b",
+      "scenario": "orbital_conjunction",
+      "seed": 42,
+      "survived": true,
+      "final_health": 1.0,
+      "min_health": 1.0,
+      "overheat_ticks": 0,
+      "brownout_ticks": 0,
+      "avg_duty": 1.0,
+      "fee_usd": 750,
+      "commit": "691276f",
+      "notes": "run by Pramod's session 2026-12-12 ~13:55 PT (issue #5, approved by Leo); no vm_fault on any of 72 ticks; 14 conjunction_avoided, 0 strikes; bus 279-280 K"
+    },
+    {
+      "program": "beam_site_v1b",
+      "scenario": "high_heat",
+      "seed": 42,
+      "survived": true,
+      "final_health": 1.0,
+      "min_health": 1.0,
+      "overheat_ticks": 0,
+      "brownout_ticks": 0,
+      "avg_duty": 0.3,
+      "fee_usd": 750,
+      "commit": "691276f",
+      "notes": "run by Pramod's session 2026-12-12 ~13:55 PT (issue #5, approved by Leo); no vm_fault on any of 72 ticks; thermal ramp held duty 0.30-0.55 (bus 350 K, env 385 K), 0 overheat: legitimate, low output"
     }
   ]
 }
