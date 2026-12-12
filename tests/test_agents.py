@@ -59,7 +59,8 @@ class StrategistTest(unittest.TestCase):
         self.assertEqual(len(ids), 1)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM decisions_log").fetchone()[0], 2)
         rows = conn.execute("SELECT kind, status FROM directives").fetchall()
-        self.assertEqual([tuple(r) for r in rows], [("fuel", "proposed")])
+        self.assertEqual([tuple(r) for r in rows], [("spot_trade", "proposed")])
+        self.assertTrue(all(r[0] in strategist.KINDS for r in conn.execute("SELECT kind FROM directives")))
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM action_batches").fetchone()[0], 0)
 
 
