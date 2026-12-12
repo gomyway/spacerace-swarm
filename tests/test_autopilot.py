@@ -155,5 +155,55 @@ class AutopilotTest(unittest.TestCase):
             ap.OUT = old
 
 
+    def test_beam_floor_matches_break_even(self):
+        self.assertAlmostEqual(ap.beam_floor(25.0, 0.002), 185, delta=6)
+        self.assertAlmostEqual(ap.beam_floor(40.0, 0.002), 200, delta=8)
+        self.assertGreater(ap.beam_floor(25.0, 0.002, tender=False), 500)
+        self.assertGreater(ap.beam_floor(None, 0.002), ap.beam_floor(100.0, 0.002) - 1)  # unknown risk = worst case
+
+    def test_guard_supervisor_restarts_and_backs_off(self):
+        t = [0.0]
+
+        class Child:
+            def __init__(self, cmd, cwd=None):
+                self.cmd, self.code = cmd, None
+                started.append(cmd)
+
+            def poll(self):
+                return self.code
+
+            def terminate(self):
+                self.code = -15
+
+            def wait(self, timeout=None):
+                return self.code
+        started = []
+        sup = ap.GuardSupervisor(['--kit', 'k'], popen=Child, clock=lambda: t[0])
+        self.assertIn('start', sup.step(185.0, False))
+        self.assertIn('beam=185', started[-1])
+        self.assertNotIn('--allow-deploy', started[-1])
+        t[0] = 30.0
+        self.assertIn('running', sup.step(190.0, False))          # small move: keep the guard
+        self.assertIn('restart', sup.step(210.0, False))          # > FLOOR_STEP: new floor
+        self.assertIn('beam=210', started[-1])
+        t[0] = 60.0
+        sup.step(210.0, True)                                     # permission change restarts with --allow-deploy
+        self.assertIn('--allow-deploy', started[-1])
+        sup.child.code = 1                                        # dies at once (another guard holds the lock)
+        t[0] = 61.0
+        self.assertIn('retry', sup.step(210.0, True))
+        self.assertIn('backoff', sup.step(210.0, True))
+        t[0] = 61.0 + ap.GUARD_BACKOFF_S + 1
+        self.assertIn('start', sup.step(210.0, True))
+
+    def test_guard_deploy_only_when_everything_allows(self):
+        policy, _ = run(snap(), [LIFTER, TENDER])
+        h = pw.History()
+        h.add(snap())
+        for g, hold, stopped, want in (({'deploy': True}, False, False, True), ({'deploy': True}, True, False, False),
+                                       ({'deploy': True}, False, True, False), ({}, False, False, False)):
+            self.assertEqual(ap.guard_inputs(policy, h, [LIFTER, TENDER], g, hold, stopped)[1], want)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -30,6 +30,13 @@ Unattended running (21-agent autonomy review + issue #5, tick ~4300):
 - State (NEV peak, last paid tick) persists in data/autopilot/state.json, so a restart cannot re-fire a mission or
   forget a drawdown. A heartbeat file is written every poll; scripts/autopilot.sh restarts it if it dies.
 - Watches for zero-g inputs (refined_rare / water_ice sell orders on the free orderbook) and alerts on changes.
+
+Acting on its own (--guard): the autopilot also runs scripts/guard_v2.py as a child, the one sender of $0 actions
+(stow, repack, repair, deploy). It keeps the guard alive (restart on exit, back off if another guard holds the
+lock) and feeds it the live strategy: the beam price floor is the break-even price at the beam's node
+(book x (wear x 0.1 + kill rate) / units, with a tender), and --allow-deploy is passed only while HOLD is off,
+mode is normal, data/STOP is absent and approvals.json has "deploy": true. A floor move of more than FLOOR_STEP
+restarts the guard with the new floor. data/STOP never stops the guard: stowing is always allowed.
 """
 import argparse
 import json
@@ -60,6 +67,8 @@ FLIGHT_NODES = {'leo_return'}  # fly.py / tender_mission.py fly only here until 
 ZERO_G_INPUTS = ('refined_rare', 'water_ice')
 OUT = os.path.join(ROOT, 'data', 'autopilot')
 STOP = os.path.join(ROOT, 'data', 'STOP')
+FLOOR_STEP = 10.0             # $/MWh: restart the guard with a new beam floor only past this move
+GUARD_BACKOFF_S = 60.0        # a guard that exits within 10 s (lock held elsewhere, bad args) is retried after this
 # Live commands per step, run in order only under a standing approval (each script re-checks HOLD and preflight).
 # fly.py sends unless --dry; tender_mission.py needs --execute --ok. Never fly.py status (metered).
 MISSIONS = {
@@ -163,6 +172,68 @@ def decide(snap, hist, assets, state, score_tick=10_080, stopped=False, grants=N
     return policy, decision
 
 
+def beam_floor(risk_pct, kill_rate, tender=True):
+    """Price ($/MWh) at which an active beam satellite breaks even per tick: income covers wear (repaired for parts
+    when a tender is at the node) plus expected loss. ~$185 at 25 % risk with a tender; ~$560 without one."""
+    r = pw.RESOURCES['beamed_energy']
+    book = r['kit'] * pw.APPRAISE
+    cost = book * (pw.wear(100.0 if risk_pct is None else risk_pct) * (pw.REPAIR_PARTS_FRAC if tender else 1.0) + kill_rate)
+    return cost / (r['units'] * 0.995)
+
+
+class GuardSupervisor:
+    """Keeps scripts/guard_v2.py running as the single $0 sender, with the autopilot's floor and deploy permission."""
+
+    def __init__(self, extra=(), popen=subprocess.Popen, clock=time.monotonic):
+        self.extra, self.popen, self.clock = list(extra), popen, clock
+        self.child, self.floor, self.deploy, self.started, self.wait_until = None, None, None, 0.0, 0.0
+
+    def command(self, floor, deploy):
+        cmd = ['python3', 'scripts/guard_v2.py', '--operator', 'autopilot', '--price-floor', 'beam=%.0f' % floor] + self.extra
+        return cmd + (['--allow-deploy'] if deploy else [])
+
+    def _stop(self):
+        if self.child is not None and self.child.poll() is None:
+            self.child.terminate()
+            try:
+                self.child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+        self.child = None
+
+    def step(self, floor, deploy):
+        now = self.clock()
+        if self.child is not None and self.child.poll() is not None:
+            quick = now - self.started < 10.0
+            self.child = None
+            if quick:
+                self.wait_until = now + GUARD_BACKOFF_S
+                return 'guard exited at once (lock held by another guard?); retry in %.0f s' % GUARD_BACKOFF_S
+        if self.child is not None and (abs(floor - self.floor) > FLOOR_STEP or deploy != self.deploy):
+            self._stop()
+            why = 'restart: floor %.0f -> %.0f, deploy %s -> %s' % (self.floor, floor, self.deploy, deploy)
+        elif self.child is not None:
+            return 'guard running (floor %.0f, deploy %s)' % (self.floor, self.deploy)
+        else:
+            why = 'start'
+        if now < self.wait_until:
+            return 'guard waiting (backoff)'
+        self.child = self.popen(self.command(floor, deploy), cwd=ROOT)
+        self.floor, self.deploy, self.started = floor, deploy, now
+        return why + ' guard (floor %.0f, deploy %s)' % (floor, deploy)
+
+
+def guard_inputs(policy, hist, assets, grants_, hold, stopped):
+    """(beam floor, allow deploy) from the strategy: the floor at the node a beam asset is at (else leo_return)."""
+    node = next((a.get('node_id') for a in assets if 'beam' in str(a.get('label', '')).lower()
+                 and not str(a.get('node_id', '')).startswith('earth')), 'leo_return')
+    n = policy['nodes'].get(node, {})
+    risk = n.get('median_risk') if n.get('median_risk') is not None else n.get('risk_now')
+    floor = beam_floor(risk, hist.hit_rate(node), tender=node in tenders_at(assets))
+    deploy = bool(grants_.get('deploy')) and not hold and not stopped and policy['mode'] == 'normal'
+    return floor, deploy
+
+
 def tenders_at(assets):
     return {a.get('node_id') for a in assets if 'tender' in str(a.get('label', '')).lower()
             and not str(a.get('node_id', '')).startswith('earth')}
@@ -243,7 +314,10 @@ def main():
     ap.add_argument('--once', action='store_true')
     ap.add_argument('--auto-paid', action='store_true')
     ap.add_argument('--score-tick', type=int, default=10_080, help='tick the score that counts is read (match end 10080)')
+    ap.add_argument('--guard', action='store_true', help='run and supervise scripts/guard_v2.py with the live strategy')
+    ap.add_argument('--guard-arg', action='append', default=[], help='passed to guard_v2, e.g. --guard-arg=--kit=beam:leo_return:edge-42686:1.0')
     a = ap.parse_args()
+    sup = GuardSupervisor(a.guard_arg) if a.guard else None
     from spacerace.client import Client
     client, hist, state = Client(), pw.History(), load_state()
     os.makedirs(OUT, exist_ok=True)
@@ -259,6 +333,10 @@ def main():
             except Exception as e:  # watcher only
                 decision['zero_g_inputs_for_sale'] = 'unknown: %r' % e
             decision['result'] = act(decision, state, a.auto_paid)
+            if sup is not None:
+                import spacerace
+                floor, deploy = guard_inputs(policy, hist, assets, grants(), spacerace.HOLD, os.path.exists(STOP))
+                decision['guard'] = sup.step(floor, deploy)
             save_state(state)
             with open(os.path.join(OUT, 'heartbeat'), 'w') as f:
                 f.write('%d %d\n' % (snap['tick'], int(time.time())))
