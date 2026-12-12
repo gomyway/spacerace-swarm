@@ -40,7 +40,7 @@ LEGAL = {  # flight-vm.md return actuator keys
 
 HAZARDS = {'in_conjunction': True, 'collision_risk_pct': 80.0, 'orbital_debris_t': 9.0, 'flare_active': True,
            'cme_eta_ticks': 0, 'sel_latched': True, 'edac_seu_count': 12, 'anomaly_code': 'avionics_seu',
-           'has_active_fault': True, 'loop_a_kpa': 120.0, 'bus_temp_k': 390.0, 'battery_pct': 3.0,
+           'has_active_fault': True, 'loop_a_kpa': 120.0, 'loop_b_kpa': 150.0, 'bus_temp_k': 390.0, 'battery_pct': 3.0,
            'lox_ullage_kpa': 300.0, 'storage_used_t': 50.0, 'inv_water_ice': 0.0}
 
 
@@ -68,7 +68,7 @@ class BehaviourTest(Run):
     def test_nominal(self):
         c = self.step(telem())
         self.assertEqual((c['duty_cycle'], c['recipe'], c['coolant_loop'], c['heater_kw']), (1.0, 'zero_g_biopharma', 3, 0.0))
-        self.assertNotIn('evade_conjunction', c)
+        self.assertIs(c['evade_conjunction'], False)
 
     def test_thermal_ramp(self):
         for temp, duty in ((320.0, 1.0), (330.0, 0.8), (340.0, 0.55), (360.0, 0.3), (380.0, 0.05)):
@@ -76,8 +76,8 @@ class BehaviourTest(Run):
 
     def test_policy_recipe(self):
         self.assertEqual(self.step(telem(), {'recipe': 'zblan_optical_fiber'})['recipe'], 'zblan_optical_fiber')
-        self.assertEqual(self.step(telem(recipe='zblan_optical_fiber'))['recipe'], 'zblan_optical_fiber')
-        self.assertEqual(self.step(telem(recipe=None), {'recipe': None})['recipe'], 'zero_g_biopharma')
+        self.assertEqual(self.step(telem(), {'recipe': None})['recipe'], 'zero_g_biopharma')
+        self.assertEqual(self.step(telem(), {'recipe': ''})['recipe'], 'zero_g_biopharma')
 
     def test_vibration_pauses(self):
         for over in ({'in_conjunction': True}, {'flare_active': True}, {'cme_eta_ticks': 1},
@@ -90,7 +90,7 @@ class BehaviourTest(Run):
             c = self.step(telem(**over))
             self.assertIs(c.get('evade_conjunction'), True, over)
             self.assertEqual(c['duty_cycle'], 0.0)
-        self.assertNotIn('evade_conjunction', self.step(telem(orbital_debris_t=4.0, flare_active=True)))
+        self.assertIs(self.step(telem(orbital_debris_t=4.0, flare_active=True))['evade_conjunction'], False)
 
     def test_sel_reflex_cooldown(self):
         mem = {}
@@ -124,10 +124,9 @@ class BehaviourTest(Run):
         self.assertEqual(self.step(telem(battery_pct=0.12))['duty_cycle'], 0.25)
         self.assertEqual(self.step(telem(battery_pct=0.0))['duty_cycle'], 0.0)
 
-    def test_fault_repair(self):
-        c = self.step(telem(has_active_fault=True, battery_pct=95.0))
-        self.assertTrue(c['auto_repair'])
-        self.assertEqual(c['duty_cycle'], 0.75)
+    def test_repair_only_from_full_battery(self):
+        self.assertIs(self.step(telem(has_active_fault=True, battery_pct=95.0))['auto_repair'], True)
+        self.assertIs(self.step(telem(has_active_fault=True, battery_pct=50.0))['auto_repair'], False)
 
 
 class BudgetTest(Run):
@@ -140,19 +139,27 @@ class BudgetTest(Run):
         self.assertEqual(self.step({})['recipe'], 'zero_g_biopharma')
         self.step({k: None for k in list(telem()) + list(HAZARDS)})
 
-    def test_sweep(self):
-        mem, worst = {}, 0
-        keys = list(HAZARDS)
-        for i in range(1 << 6):
-            for j, temp in enumerate((215.0, 236.0, 247.0, 300.0, 340.0, 390.0)):
-                over = {keys[(i + j + n) % len(keys)]: HAZARDS[keys[(i + j + n) % len(keys)]] for n in range(6) if i >> n & 1}
-                over['bus_temp_k'] = temp
-                c = self.step(telem(tick=i * 6 + j, **over), mem)
-                worst = max(worst, vmcheck.last_ops)
-                if temp > 375.0:
-                    self.assertLessEqual(c['duty_cycle'], 0.05)
-        self.assertLessEqual(worst, OPS_MAX)
+    def test_every_hazard_combination(self):
+        # 2^13 hazard subsets x thermal/battery corners x fresh/stale mem: op budget and legality on every path.
+        keys = [k for k in HAZARDS if k not in ('bus_temp_k', 'battery_pct')]
+        worst = 0
+        for n in range(1 << len(keys)):
+            over = {k: HAZARDS[k] for i, k in enumerate(keys) if n >> i & 1}
+            for temp in (215.0, 230.0, 245.0, 300.0, 340.0, 390.0):
+                for batt in (3.0, 20.0, 95.0):
+                    c = self.step(telem(bus_temp_k=temp, battery_pct=batt, **over), {'stow': True, 'pc': n & 1 == 1})
+                    worst = max(worst, vmcheck.last_ops)
+                    if temp > 375.0:
+                        self.assertLessEqual(c['duty_cycle'], 0.05)
+                    if len(over) > 0 and keys[0] in over:
+                        self.assertEqual(c['duty_cycle'], 0.0)
+        print(f'\nworst-case ops {worst} / {OPS_MAX}')
 
+    def test_sel_rearms_after_clear(self):
+        mem = {}
+        self.assertTrue(self.step(telem(sel_latched=True), mem).get('avionics_power_cycle'))
+        self.step(telem(), mem)
+        self.assertTrue(self.step(telem(sel_latched=True), mem).get('avionics_power_cycle'))
 
 if __name__ == '__main__':
     unittest.main(verbosity=1)

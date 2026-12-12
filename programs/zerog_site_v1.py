@@ -40,16 +40,18 @@ def step_site(telem, mem):
         recipe = RECIPE
 
     # Coolant: isolate a loop below 200 kPa (None = unknown, never a leak); both low -> keep dual.
+    la = telem.get('loop_a_kpa', 250.0)
+    if la == None:
+        la = 250.0
+    lb = telem.get('loop_b_kpa', 250.0)
+    if lb == None:
+        lb = 250.0
     loop = 3
-    la = telem.get('loop_a_kpa', None)
-    if la != None and la < 200.0:
-        loop = 2
-    lb = telem.get('loop_b_kpa', None)
-    if lb != None and lb < 200.0:
-        if loop == 3:
-            loop = 1
-        else:
-            loop = 3
+    if la < 200.0:
+        if lb >= 200.0:
+            loop = 2
+    elif lb < 200.0:
+        loop = 1
 
     duty = 1.0
     if evade or storm or sel:
@@ -93,9 +95,12 @@ def step_site(telem, mem):
         elif t < 250.0 and b > 0.30:
             heater = 15.0
     mem['stow'] = stow
-    cmd = {'enabled': True, 'recipe': recipe, 'duty_cycle': duty, 'coolant_loop': loop, 'heater_kw': heater,
-           'evade_conjunction': evade, 'auto_repair': b > 0.85}  # repair only from a near-full battery (v1d)
-    if seu >= 3 or (storm and seu >= 2) or telem.get('anomaly_code', '') == 'avionics_seu':
+    # auto_repair only from a near-full battery (v1d). One-line dict: a split literal re-counts its first line.
+    cmd = {'recipe': recipe, 'duty_cycle': duty, 'coolant_loop': loop, 'heater_kw': heater, 'evade_conjunction': evade}
+    cmd['auto_repair'] = b > 0.85
+    if seu >= 3 or telem.get('anomaly_code', '') == 'avionics_seu':
+        cmd['edac_scrub'] = True
+    elif storm and seu >= 2:
         cmd['edac_scrub'] = True
     if sel:  # power-cycle reflex, every other tick while latched
         if mem.get('pc', False):
