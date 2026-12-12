@@ -140,16 +140,61 @@ $0. The receipt's `created_id` is the blueprint id (`bp-…`). Then, only after 
 
 Record each run in `docs/qualification.json` (`known_bug` for any duty-0 run).
 
-## 8. `beam_site_v1` and the beam surrogate — TODO (Alan)
+## 8. `beam_site_v1` and the beam surrogate (Alan, PR #14)
 
-- PR / sha: **TODO**
-- What `step_site` commands on a dark tick, and the bus draw it leaves: **TODO**
-- `beam_site.py` table (scenario × seeds: MWh/tick, peak bus K, min battery): **TODO**
-- Does it agree with section 3 on the 4-lit / 2-dark cycle? **TODO**
+> **Reworked after the paid stands (issue #5):** `kessler_debris` and `orbital_conjunction` faulted at the server's
+> 2,400 ops/tick limit on 44 of 72 ticks (the local counter read 915 and undercounts by at least 2.6x), and `high_heat` ran at duty 0.
+> The rework is `compute_site_v1e`-sized: **292 local ops/tick** on every scenario and seed, down from 915, and
+> `tests/test_beam_site.py::test_op_budget` keeps it at or under 300.
+> - The program uses straight-line `x or default` reads with no helpers, and decides `evade_conjunction` first.
+> - It uses v1e's thermal ramp (325/335/350/375 K → 0.8/0.55/0.3/0.05), so `high_heat` at 338 K holds 0.55 duty.
+> - Dark is detected from `solar_flux` (< 0.05), with transmitters off. Coolant isolation uses v1e's 200 kPa rule.
+>
+> Surrogate output is unchanged (2.65–3.02 MWh/tick; high_heat 2.84–2.88). Leo's site sim: battery-empty ticks 1–8/360 (kessler 40).
+> **The tables below are from the pre-rework program.** Re-run the stands: kessler_debris, orbital_conjunction, high_heat,
+> and cme_storm too, because the flare/CME path was rewritten ($3,000).
 
-## 9. Ascent twin at 13.45 t — TODO (Alan)
+- **PR #14** (`alan-beam`): `programs/beam_site_v1.py`, `spacerace/sim/beam_site.py`, `tests/test_beam_site.py`. VM-clean, ≤ 997 ops/tick.
+- **Dark tick (fixed after section 3's finding).** Before the fix, the power cap `1 + budget/full_kw` still allowed ~0.8 duty with no sun, and "beam as a heater" held 0.5 when cold, so the transmitters drained the battery. In `scripts/beam_design.py` that was **~117 of 360 ticks battery-empty**. Now, when `solar_gen_kw + nuclear_gen_kw < 1`:
+  - `duty_cycle 0` and `enabled false` (nothing to beam without sun);
+  - no beam-as-heater; `heater_kw` only while the battery is above 2%;
+  - `auto_repair` only below health 0.75 (lit: below 0.90) or on an active fault;
+  - evasion stays on (safety over battery: 40 kWh).
+  - Lit duty is capped at the power actually there (`budget / full_kw`).
+  - That leaves the 7.0 kW transmitters-off bus: 121 kWh over 17.3 h, inside the 170 kWh.
+- **`scripts/beam_design.py --site beam_site_v1`** (Leo's site sim, real 4 lit / 2 dark cycle, 13.45 t design):
 
-20 seeds with the real payload (0.05 t under the lifter's 13.5 t): periapsis, eccentricity, max Q, propellant left. **TODO**
+| Scenario | Min health | Bus T (K) | Lit duty | Battery-empty ticks (before → after) |
+|---|---|---|---|---|
+| nominal | 0.93 | 268–299 | 0.64 | 117 → **1** /360 |
+| cme_storm | 0.95 | 268–299 | 0.61 | 115 → **4** |
+| high_heat | 0.89 | 289–330 | 0.60 | 116 → **3** |
+| kessler_debris | 0.78 | 268–301 | 0.64 | 116 → **38** (dark-tick evasions, 40 kWh each) |
+| orbital_conjunction | 0.97 | 268–299 | 0.59 | 117 → **8** |
+| coolant_leak | 0.93 | 268–307 | 0.63 | 118 → **3** |
+
+  Earnings at tick 3389 ($358/MWh): 2.86 MWh/tick, **$1,020/tick**, payback 199 ticks on new money ($202.5k), 467 all-in. At half price: $510/tick, 397 / 935 ticks.
+- **`spacerace/sim/beam_site.py`** (Alan's surrogate, 400 ticks × seeds 1–3, all 3/3 OK):
+
+| Scenario | MWh/tick | Bus T (K) | Min health |
+|---|---|---|---|
+| nominal | 2.88–2.93 | 273–290 | 0.84 |
+| cme_storm | 2.65–2.72 | 270–290 | 0.82 |
+| high_heat | 3.01–3.02 | 290–333 | 0.84 |
+| kessler_debris | 2.88–2.92 | 271–290 | 0.62 |
+| orbital_conjunction | 2.68–2.74 | 271–290 | 0.79 |
+| coolant_leak | 2.88–2.93 | 277–298 | 0.94 |
+| cold | 1.52–1.55 | 230–281 | 0.84 (battery reaches 0%) |
+
+- **Agreement with section 3:** MWh agree (2.86 vs 2.65–3.02). My surrogate averages sunlight (0.66) instead of discrete dark ticks, so **its battery numbers don't test the 4/2 cycle**: use the site-sim column above for that. Open question 1 (does a disabled transmitter still draw 12 kW?) stays open. If it does, the dark bus is 31 kW, the battery empties every dark tick, and only a lighter bus or a `battery_bank` (2 t, does not fit) fixes it. Check it on the first pulse.
+
+## 9. Ascent twin at 13.45 t (Alan)
+
+`run_ascent(ascent_v1, payload_t=13.45)`, 20 seeds: **20/20 orbit_achieved**.
+- Periapsis 175.7–185.6 km; eccentricity ≤ 0.0022.
+- Max Q ≤ 31.8 kPa (limit 52; 54 with the fairing check); peak 4.8 g.
+- Propellant left 13.6–14.15 t.
+- `twin.simulate_ascent` now takes `payload_t` (PR #14). Preflight should pass 13.5 (one line in PR #13's `check_ascent`).
 
 ## 10. Preflight PASS output — TODO (Pramod)
 
