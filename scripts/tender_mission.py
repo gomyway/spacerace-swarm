@@ -170,7 +170,7 @@ def main(argv=None, link=None):
     p.add_argument('--kit', default='kit-38659', help='tender-kit-2 (bp-37900)')
     p.add_argument('--dest', default='leo_return')
     p.add_argument('--site', default='compute_site_v2')
-    p.add_argument('--site-id', default=None, help='the edge-* id upload_site_autonomy returned for --site: the server binds by id, not by name')
+    p.add_argument('--site-id', default='edge-41631', help='the edge-* id upload_site_autonomy returned for --site (edge-41631 = compute_site_v2 at c9b9953, uploaded tick 4120): the server binds by id, not by name')
     p.add_argument('--mission', default='tender-2', help='names the idempotency keys and the resume record')
     a = p.parse_args(argv)
     import spacerace
