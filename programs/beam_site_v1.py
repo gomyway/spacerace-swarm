@@ -2,13 +2,14 @@
 # compute_site_v1e (~300 local ops): straight-line telem reads, no helper calls, no loops.
 # Order: conjunction evasion first (a faulted step latches outputs), then SEL, then duty.
 # Duty: v1e's thermal ramp (325/335/350/375 K) and battery ladder; transmitters off in the dark (LEO is 4 lit / 2 dark
-# ticks, 170 kWh, so dark draw must stay under ~9.8 kW); flare/CME caps duty at 0.2. 'x or d' reads are None-safe.
+# ticks, 170 kWh, so dark draw must stay under ~9.8 kW); flare/CME caps duty at 0.2. Evasion (risk > 45 %, conjunction, or node debris > 4 t) keeps duty: its ~4.6 kW is inside the battery ladder. 'x or d' reads are None-safe.
 EVADE_RISK_PCT = 45.0  # above leo_return's 23-45 % background band (a > 5 % rule evades forever)
+EVADE_DEBRIS_T = 4.0   # node debris (window / guard R3); kessler_debris stand struck compute_site_v2 at 38-45 % with 16 t
 
 
 def step_site(telem, mem):
     cmd = {'enabled': True, 'priority': 1}
-    if telem.get('in_conjunction') or (telem.get('collision_risk_pct') or 0.0) > EVADE_RISK_PCT:
+    if telem.get('in_conjunction') or (telem.get('collision_risk_pct') or 0.0) > EVADE_RISK_PCT or (telem.get('orbital_debris_t') or 0.0) > EVADE_DEBRIS_T:
         cmd['evade_conjunction'] = True
     if telem.get('sel_latched'):
         cmd['avionics_power_cycle'] = True
@@ -73,8 +74,6 @@ def step_site(telem, mem):
         duty = 0.05
     if storm:
         duty = min(duty, 0.2)
-    if cmd.get('evade_conjunction'):
-        duty = min(duty, 0.5)
     if t < 255.0 and duty < 0.5 and not storm:
         duty = 0.5  # beaming heat is the cheapest heater while the sun is up
     cmd['duty_cycle'] = duty
