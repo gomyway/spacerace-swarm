@@ -23,6 +23,8 @@ def dispatch(conn, post, ref_id, step_name, target_tick, actions):
     actions = list(actions)
     if len(actions) > MAX_ACTIONS:
         raise ValueError(f'{len(actions)} actions > {MAX_ACTIONS} per batch')
+    from spacerace import policy
+    policy.check_actions(actions)  # HOLD / data/STOP: refuse before claiming the key, so a later retry is still possible
     key = idempotency_key(ref_id, step_name, target_tick)
     existing = _row(conn, key)
     if existing is not None:

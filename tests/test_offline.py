@@ -141,6 +141,9 @@ class StreamTest(unittest.TestCase):
 
 class DaemonTest(unittest.TestCase):
     def test_approved_directive_dispatched_once(self):
+        import spacerace
+        hold, spacerace.HOLD = spacerace.HOLD, False  # policy gate refuses paid kinds under HOLD (tests/test_policy.py)
+        self.addCleanup(setattr, spacerace, 'HOLD', hold)
         conn = stream.open_db(':memory:')
         conn.execute("INSERT INTO directives (directive_id, kind, params, proposed_by, created_tick, status) VALUES "
                      "('d1', 'spot_trade', ?, 'economy', 5, 'approved'), ('d2', 'spot_trade', '{}', 'x', 5, 'proposed')",

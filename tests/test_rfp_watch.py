@@ -221,6 +221,9 @@ class ProposeTest(unittest.TestCase):
         self.assertIsInstance(json.loads(ours['params']), dict)
 
     def test_daemon_posts_exactly_the_bid_after_approval(self):
+        import spacerace
+        hold, spacerace.HOLD = spacerace.HOLD, False  # policy gate refuses paid kinds under HOLD (tests/test_policy.py)
+        self.addCleanup(setattr, spacerace, 'HOLD', hold)
         rfp_watch.propose(self.conn, response([rfp('bio')]), 1300, CAPS)
         posted = []
 

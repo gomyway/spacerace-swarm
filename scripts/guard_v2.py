@@ -39,7 +39,7 @@ R2 reads catalog `recent_impacts` rows by their `id` and `node_id` (live shape a
 debris_added_t, summary); the list holds only the last few impacts game-wide, so it is read every loop.
 
 One instance (lockfile data/guard.lock), one named operator. Decisions go to data/guard/log.jsonl, one JSON line each
-with tick, asset, action, rule and inputs; spacerace.status_server shows them on /logs. Exits 2 after 5 errors in a row.
+with tick, asset, action, rule and inputs; spacerace.status_server shows them on /logs. After 5 errors in a row it logs an ALERT and keeps running with capped backoff.
 """
 import argparse
 import hashlib
@@ -588,10 +588,10 @@ def main(argv=None):
         except Exception as e:
             errors += 1
             print(f'guard_v2 error {errors}/5: {type(e).__name__}: {str(e)[:160]}', file=sys.stderr, flush=True)
-            if errors >= 5:
-                write({'tick': guard.tick, 'asset': None, 'action': 'ALERT', 'rule': 'exit',
-                       'inputs': {'note': 'guard exiting after 5 consecutive errors: assets are UNGUARDED'}})
-                sys.exit(2)
+            if errors == 5:  # alert once, then keep guarding with capped backoff: an exited guard protects nothing
+                write({'tick': guard.tick, 'asset': None, 'action': 'ALERT', 'rule': 'errors',
+                       'inputs': {'note': '5 consecutive errors; still running with backoff (was: exit, assets unguarded)'}})
+            time.sleep(min(30.0, 0.5 * 2 ** min(errors, 6)))
         time.sleep(a.every)
 
 
