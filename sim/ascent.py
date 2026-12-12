@@ -134,7 +134,7 @@ def run_ascent(step, vehicle=None, pad=None, azimuth_deg=90.0, payload_t=0.0, se
     elev = max(0.0, pad.get("elevation_m", 0.0))
     v_rot = 465.1 * math.cos(lat) * math.sin(math.radians(azimuth_deg))
 
-    stages = [dict(s, dry=dry_mass_floor(s), fuel=float(s["propellant_mass_t"]), isp_vac=isp_vac(s))
+    stages = [dict(s, dry=dry_mass_floor(s), fuel=float(s.get("fuel_t", s["propellant_mass_t"])), isp_vac=isp_vac(s))
               for s in vehicle["stages"]]
     fair = vehicle.get("fairing")
     fairing_attached = bool(fair)
@@ -146,7 +146,10 @@ def run_ascent(step, vehicle=None, pad=None, azimuth_deg=90.0, payload_t=0.0, se
     max_q = fair.get("max_q_pa", 52000.0) if fair else 52000.0
     target_alt = max(target_alt_m, ATM_TOP + 35000.0)
     min_safe_peri = ATM_TOP + 35000.0
-    fixed_t = vehicle.get("frame_mass_t", 0.0) + payload_t
+    frame_t = vehicle.get("frame_mass_t")
+    if frame_t is None and "dry_mass_t" in vehicle:  # raw server blueprint: derive the non-stage dry mass
+        frame_t = vehicle["dry_mass_t"] - sum(s["dry_mass_t"] for s in vehicle["stages"]) - fair_mass
+    fixed_t = max(0.0, frame_t or 0.0) + payload_t
 
     def mass_t():
         return fixed_t + fair_mass + sum(s["dry"] + s["fuel"] for s in stages[si:])

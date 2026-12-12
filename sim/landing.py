@@ -124,7 +124,11 @@ def run_booster_landing(step, vehicle=None, seed=None, **init):
             "max_thrust_kn": e["fmax"] / 1000.0, "isp_eff_s": e["isp"], "nozzle_eps": v["eps"],
             "fairing_attached": False, "max_touchdown_speed_ms": V_TD,
         }
-        cmd = step(telem, mem) or {}
+        try:
+            cmd = step(telem, mem) or {}
+        except Exception as ex:  # VmError / runtime error in flight software = failed flight, not a crash
+            reason = "script_error: %s" % ex
+            break
         thr = float(cmd.get("throttle", 0.0))
         thr = 0.0 if thr <= 0.0 else min(1.0, max(0.32, thr))
         eng = int(min(n_eng, max(1, cmd.get("active_engines", n_eng))))
@@ -133,6 +137,7 @@ def run_booster_landing(step, vehicle=None, seed=None, **init):
         k2 = deriv([a + 0.5 * DT * b for a, b in zip(s, k1)], thr, eng, pitch)
         k3 = deriv([a + 0.5 * DT * b for a, b in zip(s, k2)], thr, eng, pitch)
         k4 = deriv([a + DT * b for a, b in zip(s, k3)], thr, eng, pitch)
+        s_prev = s
         s = [a + DT / 6 * (b + 2 * c + 2 * d + f) for a, b, c, d, f in zip(s, k1, k2, k3, k4)]
         s[4] = max(s[4], dry)
         t += DT
@@ -147,6 +152,12 @@ def run_booster_landing(step, vehicle=None, seed=None, **init):
             reason = "rud_g_load"
             break
         if e["alt"] <= 0.0:
+            # interpolate the state to the alt = 0 crossing (end-of-step state is already below ground)
+            a0 = s_prev[0] - R
+            f = a0 / (a0 - e["alt"]) if a0 > e["alt"] else 1.0
+            s = [x + f * (y - x) for x, y in zip(s_prev, s)]
+            e = env(s, thr, eng, pitch)
+            trace[-1].update({"alt": e["alt"], "dr": s[1] * R, "vr": s[2], "vx": e["vat"]})
             dr = s[1] * R
             if e["vair"] > V_TD:
                 reason = "rud_hard_touchdown"

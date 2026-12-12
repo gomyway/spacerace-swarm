@@ -9,7 +9,7 @@ import math
 import os
 import sys
 
-from sim.ascent import STARTER_LIFTER_GUESS, dry_mass_floor, isp_vac, G0
+from sim.ascent import STARTER_LIFTER, dry_mass_floor, isp_vac, G0
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CAT = json.load(open(os.path.join(ROOT, "docs", "catalog.json")))
@@ -162,7 +162,7 @@ def plan(payload_override=None):
     orbit = pick_orbit(rows)
     st = size_station(DUTY[orbit["node"]])
     payload_t = payload_override or st["mass_t"]
-    veh = STARTER_LIFTER_GUESS
+    veh = STARTER_LIFTER
     budget = stage_budget(veh, payload_t)
     load = propellant_load(veh)
     fuel_cost = sum(buy_cost(k, v) for k, v in load.items())
@@ -205,7 +205,7 @@ def report(p):
           f"(1 dark substep needs {st['draw_kw'] * SUB_H:.0f} kWh)")
     print(f"heat {st['heat_kw']:.0f} kW, rad cap {st['rad_cap_kw']:.0f} kW -> T_bus {st['t_hot']:.1f} K sunlit "
           f"(sink {SINK_HOT:.0f}), {st['t_cold']:.1f} K umbra, {st['t_idle_cold']:.1f} K idle umbra\n")
-    print(f"== Lifter budget ({STARTER_LIFTER_GUESS['name']}), payload {p['payload_t']:.2f} t ==")
+    print(f"== Lifter budget ({STARTER_LIFTER['name']}), payload {p['payload_t']:.2f} t ==")
     for b in p["budget"]:
         print(f"{b['name']:4}{b['prop']:>10} mp {b['mp_t']:6.1f} t dry {b['dry_t']:5.2f} t m0 {b['m0_t']:6.1f} "
               f"mf {b['mf_t']:6.1f} Isp_vac {b['isp']:5.1f} s dv {b['dv_ms']:6.0f} m/s")
@@ -228,3 +228,19 @@ if __name__ == "__main__":
     if "--json" not in sys.argv:
         print("== Fallback: own lifter if starter lifter can't carry it (NOT submitted) ==")
         print(json.dumps(p["fallback_actions"], indent=1))
+
+
+# ---------- hooks read by mission/plan.py ----------
+PAYLOAD_BLUEPRINT = STATION_BP
+
+
+def payload_actions():
+    return [plan()["actions"][0]]  # register_blueprint for the compute station
+
+
+# Propellant to buy and load, {commodity: t}: set from the validated 5-round sweep (logs/sweep/summary.json).
+# Full tanks (S1 410 t methalox + S2 110 t hydrolox; sweep round 1: 2000/2000). refuel_assembly takes per-commodity
+# totals and the docs do not say how LOX is split between stages, so a partial load could starve S2.
+# Sweep-validated cheaper load (S1 354.5 t + S2 99 t, 10,000/10,000 in sim, -$13k) once per-stage fill is confirmed:
+#   {"lox": 361.35, "lch4": 77.99, "lh2": 14.16}
+STARTER_PROPELLANT_T = {"lox": 414.07, "lch4": 90.2, "lh2": 15.73}

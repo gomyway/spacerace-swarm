@@ -1,0 +1,118 @@
+{
+ "seed": 1,
+ "weather": null,
+ "weather_source": "offline",
+ "wind_shear_ms": 6.16,
+ "ascent": {
+  "success": true,
+  "reason": "orbit_achieved",
+  "final": {
+   "t": 541.0,
+   "alt_m": 177786.65175680444,
+   "apoapsis_m": 268573.51065730955,
+   "periapsis_m": 154462.2864684984,
+   "e": 0.008667748872640685,
+   "mass_t": 39.25253985958107,
+   "stage_idx": 1,
+   "v_rot_ms": 398.85652615934504,
+   "downrange_m": 1611482.6214191567,
+   "peak_q_pa": 29058.5265663108,
+   "peak_g": 4.040803034683727,
+   "peak_mach": 26.824801508073886,
+   "peak_q_sin_aoa": 957.2811643514249,
+   "peak_heat_wm2": 6728.012446456451,
+   "separations": [
+    {
+     "t": 163.0,
+     "stage_idx": 0,
+     "fuel_t": 34.00950536286973,
+     "alt_m": 62547.68780581653,
+     "v_r": 852.4132375860568,
+     "v_t": 2490.8064657712325,
+     "downrange_m": 86043.83754564855
+    }
+   ],
+   "s1_fuel_at_sep_t": 34.00950536286973,
+   "remaining_fuel_t": 13.051844207407157,
+   "dispersion": {
+    "atm": 0.989030927323372,
+    "thrust": 1.0069486747387446,
+    "wind": 0.5275492379532281
+   }
+  }
+ },
+ "booster_landing": {
+  "success": true,
+  "reason": "landed_asds",
+  "final": {
+   "t": 335.0,
+   "alt_m": 0.0,
+   "downrange_m": 547941.3239885262,
+   "v_surface_ms": 1.0572809049871268,
+   "fuel_t": 6.948145814997708,
+   "max_q_pa": 60043.16269008092,
+   "max_g": 8.164221371238698,
+   "atm_disp": 0.989030927323372,
+   "thrust_disp": 1.0069486747387446
+  },
+  "init": {
+   "t": 163.0,
+   "stage_idx": 0,
+   "fuel_t": 34.00950536286973,
+   "alt_m": 62547.68780581653,
+   "v_r": 852.4132375860568,
+   "v_t": 2490.8064657712325,
+   "downrange_m": 86043.83754564855
+  }
+ },
+ "orbit_ops": {
+  "success": true,
+  "reason": "ok",
+  "final": {
+   "T": 309.82408230020906,
+   "batt_kwh": 1140.051851851851,
+   "health": 0.961903268295335,
+   "tick": 400
+  },
+  "stats": {
+   "avg_delivered_duty": 1.2439678348698855,
+   "avg_pflops": 5.597855256914478,
+   "tmin": 274.5741009721324,
+   "tmax": 313.1545803017625,
+   "max_ops": 750,
+   "vm_errors": [],
+   "min_batt_pct": 50.0,
+   "min_health": 0.9119,
+   "mem_bytes": 11
+  }
+ },
+ "reentry": {
+  "success": true,
+  "reason": "touchdown 4.14 m/s",
+  "final": {
+   "t": 1316.5,
+   "alt_m": -0.02721963170915842,
+   "v_surface_ms": 4.142762128460852,
+   "downrange_m": 1788439.822843789,
+   "mass_t": 18.382839436661907,
+   "ablator_remaining_t": 0.22708491061838865,
+   "ablator_used_t": 0.07291508938161134,
+   "fuel_t": 0.5557545260435324,
+   "peak_g_load": 4.9221899368830115,
+   "peak_heat_flux_wm2": 1129479.9251222415,
+   "peak_q_pa": 22364.420285314765,
+   "chutes_deployed": true
+  },
+  "capsule": {
+   "mass_t": 18.7,
+   "diameter_m": 4.5,
+   "ablator_mass_t": 0.3,
+   "lift_to_drag": 0.3,
+   "has_chutes": true,
+   "max_thrust_kn": 480.0,
+   "engine_count": 1,
+   "isp_s": 450.0,
+   "fuel_t": 0.8
+  }
+ }
+}

@@ -5,7 +5,7 @@
 T_SET = 322.0      # bus setpoint (junction factor is 1.0 up to 335 K; ~7 K overshoot margin)
 T_COLD = 255.0     # below this, generate heat (compute first, heater if compute is not allowed)
 RESERVE = 0.30     # battery fraction kept for survival heating
-EVADE_PCT = 0.5    # collision risk % that triggers an avoidance burn
+EVADE_PCT = 0.0    # dodge every flagged conjunction: ~40 kWh vs a -70% health collision
 
 
 def num(telem, k, d):
@@ -39,7 +39,7 @@ def step_site(telem, mem):
     out["edac_scrub"] = seu >= 10.0 or (safe and seu >= 2.0)
 
     risk = num(telem, "collision_risk_pct", 0.0)
-    evade = flag(telem, "in_conjunction") and risk >= EVADE_PCT
+    evade = flag(telem, "in_conjunction") and risk > EVADE_PCT
     out["evade_conjunction"] = evade
 
     health = num(telem, "health", 1.0)

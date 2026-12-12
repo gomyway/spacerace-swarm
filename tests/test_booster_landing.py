@@ -12,6 +12,7 @@ PATH = os.path.join(os.path.dirname(__file__), "..", "gnc", "booster_landing.py"
 SRC = open(PATH).read()
 STEP = load_step(PATH)
 CAP = DEFAULT_S1["prop_capacity_t"]
+OPS_HEADROOM = 2500  # vmcheck op count is an estimate; keep real margin under the 4000 ops/step budget
 
 
 def vm_step():
@@ -46,17 +47,19 @@ def main():
     r = run_booster_landing(f)
     print("nominal full tank:", r["reason"], {k: round(v, 2) for k, v in r["final"].items()}, "peak ops", peak[0])
     assert r["success"], r["reason"]
-    assert peak[0] < vmcheck.FLIGHT_OPS
+    assert peak[0] <= OPS_HEADROOM, peak[0]
 
-    # realistic separation reserves through the VM: RTLS at 12 %, ASDS at 4 %
-    for ff, want in [(0.12, "landed_rtls"), (0.04, "landed_asds")]:
+    # realistic separation reserves through the VM: RTLS at 15 %, ASDS at 3 % / 2 %
+    for ff, want in [(0.15, "landed_rtls"), (0.03, "landed_asds"), (0.02, "landed_asds")]:
         f, peak = vm_step()
         r = run_booster_landing(f, fuel_fraction=ff)
         print(f"fuel {ff:.0%}:", r["reason"], "pad/dr", round(r["final"]["downrange_m"]), "peak ops", peak[0])
         assert r["reason"] == want, r["reason"]
+        assert peak[0] <= OPS_HEADROOM, peak[0]
 
     # >= 200 seeded dispersions (atm/thrust per spec + initial-state scatter) per case
-    for ff, site, need in [(1.0, None, 0.97), (0.12, "rtls", 0.95), (0.04, "asds", 0.97)]:
+    for ff, site, need in [(1.0, None, 0.99), (0.15, None, 0.99), (0.12, None, 0.99), (0.12, "rtls", 0.97), (0.03, None, 0.99),
+                           (0.025, None, 0.99)]:
         runs = []
         for seed in range(200):
             rng = random.Random(1000 + seed)
@@ -68,7 +71,7 @@ def main():
         for x in runs:
             if not x["success"]:
                 fails[x["reason"]] = fails.get(x["reason"], 0) + 1
-        print(f"dispersions fuel={ff:.0%} site={site or 'auto'}: {rate(runs):.1%} success, fails {fails}")
+        print(f"dispersions fuel={ff:.1%} site={site or 'auto'}: {rate(runs):.1%} success, fails {fails}")
         assert rate(runs) >= need
 
     # non-reusable stage refuses cleanly

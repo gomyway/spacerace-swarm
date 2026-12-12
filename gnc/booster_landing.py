@@ -1,29 +1,30 @@
 # VM-legal Stage-1 recovery controller: def step(telem, mem) for phase booster_landing.
-# Modes: boostback (RTLS only) -> coast -> entry (Q guard) -> coast -> landing (suicide burn, engine-out to 1).
+# Modes: boostback (RTLS only) -> coast/trim -> entry (Q guard) -> coast -> landing (suicide burn, engine-out to 1).
 # Everything read from telem. Pitch is always explicit (omitted pitch = +90, NOT retrograde).
 # Tuning knobs (pre-seed mem to override): force ("rtls"/"asds"), cda_m2, rtls_land_dv, x_aim,
-# entry_q_hi, entry_q_lo, entry_alt, land_cap_g, a_hi_frac, h1, h_pad, tau_v, kx.
+# entry_q_hi, entry_q_lo, entry_alt, trim_on, trim_off, trim_alt, trim_scale,
+# land_cap_g, a_hi_frac, h1, h_pad, tau_v, kx.
 import math
 
 
 def predict(alt, vr, vx, x, k, g, rb, vrot):
-    # coarse polar ballistic with implicit drag (k = CdA/m), centrifugal + curvature terms; returns [impact_x, max_q]
+    # coarse polar ballistic, implicit drag (k = CdA/m), centrifugal + curvature; returns [impact_x, max_q]
     qmax = 0.0
-    i = 0
-    while i < 60 and alt > 0:
-        dt = clamp(alt / 5000.0, 2.5, 10.0)
-        rho = 1.225 * exp(-alt / 7900.0)
-        v = hypot(vr, vx)
-        qmax = max(qmax, 0.5 * rho * v * v)
-        f = 1.0 / (1.0 + 0.5 * rho * k * v * dt)
+    gr = g * rb * rb
+    # dt sized for ~5000 m altitude steps; iteration cap bounds VM ops (~70 ops/iteration)
+    for i in range(18):
+        if alt <= 0:
+            break
+        dt = clamp(5000.0 / (abs(vr) + 80.0), 1.5, 25.0)
         r = rb + alt
-        vt = vx + vrot
-        vr = vr * f + (vt * vt / r - g * rb * rb / (r * r)) * dt
+        q = 0.6125 * exp(alt * -0.00012658) * (vr * vr + vx * vx)
+        qmax = max(qmax, q)
+        f = 1.0 / (1.0 + q * k * dt / (hypot(vr, vx) + 1.0))
+        vr = vr * f + ((vx + vrot) ** 2 - gr / r) / r * dt
         vx = vx * f
         alt += vr * dt
-        x += vx * dt * rb / r
-        i += 1
-    if vr < 0 and alt < 0:
+        x += vx * dt
+    if vr < 0:
         x += vx * alt / (-vr)
     return [x, qmax]
 
@@ -59,7 +60,7 @@ def step(telem, mem):
     if mode == "":
         dv = telem["isp_eff_s"] * g0 * log(m / (m - fuel))
         tf = (vr + sqrt(vr * vr + 2.0 * g * alt)) / g
-        need = abs(vx) + 1.3 * abs(x) / tf + mem.get("rtls_land_dv", 700.0)
+        need = abs(vx) + 1.3 * abs(x) / tf + mem.get("rtls_land_dv", 1150.0)
         site = "asds"
         if dv > need:
             site = "rtls"
@@ -76,7 +77,7 @@ def step(telem, mem):
     # boostback: horizontal retro burn (pitch 180) until predicted impact reaches the pad
     if mode == "boostback":
         xi = predict(alt, vr, vx, x, k, g0s, rb, vrot)[0]
-        err = xi - mem.get("x_aim", 0.0)
+        err = xi - mem.get("x_aim", 600.0)
         vu = max(vr, 0.0)
         tf = (vu + sqrt(vu * vu + 2.0 * g * max(alt, 1.0))) / g
         thr_cap = min(1.0, cap_g * g0 * m / (n * f1))
@@ -96,11 +97,11 @@ def step(telem, mem):
     if (mode == "coast" or mode == "entry" or mode == "trim") and vr < 0 and alt > 8000:
         pr = predict(alt, vr, vx, x, k, g0s, rb, vrot)
         qp = pr[1]
-        err = pr[0] - mem.get("x_aim", 0.0)
+        err = pr[0] - mem.get("x_aim", 600.0)
         rtls = mem.get("site", "") == "rtls"
         if qp > mem.get("entry_q_hi", 0.92) * qlim and alt < mem.get("entry_alt", 70000.0):
             mode = "entry"
-        if mode == "entry" and qp < mem.get("entry_q_lo", 0.86) * qlim:
+        if mode == "entry" and qp < mem.get("entry_q_lo", 0.9) * qlim:
             mode = "coast"
         if mode == "coast" and rtls and abs(err) > mem.get("trim_on", 400.0) and alt > mem.get("trim_alt", 15000.0):
             mode = "trim"
@@ -129,12 +130,12 @@ def step(telem, mem):
     if mode == "landing" or (mode == "coast" and vr < 0):
         vd = -vr
         acap = min(n * f1 / m, cap_g * g0)
-        a_hi = max(mem.get("a_hi_frac", 0.6) * acap - g, 1.0)
+        a_hi = max(mem.get("a_hi_frac", 0.75) * acap - g, 1.0)
         klo = 1
         while klo < n and klo * f1 / m < 1.3 * g:
             klo += 1
         a_lo = clamp(0.55 * klo * f1 / m - g, 1.0, 6.0)
-        h1 = mem.get("h1", 60.0)
+        h1 = mem.get("h1", 30.0)
         h = max(alt - mem.get("h_pad", 0.5), 0.0)
         hn = max(h - max(vd, 0.0) * 0.5, 0.0)
         vc0 = 0.3 * vtd

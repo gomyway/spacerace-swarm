@@ -19,7 +19,7 @@ def run_ascent(step, vehicle=None, pad=None, azimuth_deg=90.0, payload_t=0.0, se
 
     dry = [dry_mass(s) for s in stages]
     m_frame = frame_mass(veh)
-    fuel = [s["propellant_mass_t"] for s in stages]
+    fuel = [s.get("fuel_t", s["propellant_mass_t"]) for s in stages]  # partial load; tank (dry) sized by capacity
     k = 0
     fair_attached = bool(fairing)
     fair_mass = fairing.get("mass_t", 0.0) if fairing else 0.0
