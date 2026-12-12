@@ -5,7 +5,7 @@
 
     GET /status   one JSON document: tick, cash, NEV, rank, our assemblies (node / health / state), market prices for
                   orbital_compute and beamed_energy, leo_return / leo_freeflyer risk + debris, the last 50 action
-                  receipts and events, and the preflight result for the pending tender launch
+                  receipts and events, and the preflight results for the pending launches (beam satellite, then tender)
     GET /         the same JSON as one small HTML page (auto-refresh 10 s)
     GET /logs     newline-delimited JSON of receipts and events (?n=200), also appended to logs/ops.jsonl, plus our
                   own lines: a `snapshot` every minute and a `gate` line when a watched orbit crosses the launch gate
@@ -39,44 +39,50 @@ GUARD_KEEP = 30
 WATCH_NODES = ('leo_return', 'leo_freeflyer')
 SECTORS = ('orbital_compute', 'beamed_energy')
 LOGGED_KINDS = ('action_receipt', 'event', 'command_queued')
-# The pending launch (issue #5): tender-kit-2 on zerog-lifter-1 to leo_return under compute_site_v2.
-PENDING = {'kit': 'tender', 'dest': 'leo_return', 'site': 'compute_site_v2', 'lifter': 'zerog-lifter-1'}
-MAX_RISK_PCT, MAX_DEBRIS_T, HOLD_TICKS, MAX_GAP_TICKS = 25.0, 10.0, 50, 12
+# Pending launches (issue #5, Leo 21:15Z): the beam satellite on the paid lifter, then the tender on a second one.
+PENDING = [{'kit': 'beam', 'dest': 'leo_return', 'site': 'beam_site_v1', 'lifter': 'zerog-lifter-1'},
+           {'kit': 'tender', 'dest': 'leo_return', 'site': 'compute_site_v2', 'lifter': 'lifter-2 (not built)'}]
+# Alan's amended launch window (scripts/preflight.py is the gate; these mirror it for the node table).
+MAX_RISK_PCT, MAX_DEBRIS_T, QUIET_TICKS, RISK_READS = 45.0, 4.0, 20, 10
 
 
 class RiskWindow:
-    """How long a node has stayed inside the launch gate (risk <= 25 %, debris <= 10 t), from catalog samples.
+    """A node against the launch window: median risk over the last 10 reads, debris, and ticks since an impact."""
 
-    One sample over the gate, or a gap of more than MAX_GAP_TICKS between samples, restarts the count: a window we
-    did not watch does not count as held."""
+    def __init__(self, max_risk=MAX_RISK_PCT, max_debris=MAX_DEBRIS_T, quiet=QUIET_TICKS, reads=RISK_READS):
+        self.max_risk, self.max_debris, self.quiet = max_risk, max_debris, quiet
+        self.risks = deque(maxlen=reads)
+        self.last_tick = self.risk = self.debris = self.impact_tick = None
 
-    def __init__(self, max_risk=MAX_RISK_PCT, max_debris=MAX_DEBRIS_T, need=HOLD_TICKS, max_gap=MAX_GAP_TICKS):
-        self.max_risk, self.max_debris, self.need, self.max_gap = max_risk, max_debris, need, max_gap
-        self.since = self.last_tick = self.risk = self.debris = None
-
-    def add(self, tick, risk, debris):
+    def add(self, tick, risk, debris, impact_ticks=()):
         if tick is None or risk is None or debris is None:
             return
         if self.last_tick is not None and tick < self.last_tick:
-            self.since = None            # the server rolled back: start again
-        ok = risk <= self.max_risk and debris <= self.max_debris
-        gap = self.last_tick is not None and tick - self.last_tick > self.max_gap
-        if not ok:
-            self.since = None
-        elif self.since is None or gap:
-            self.since = tick
+            self.risks.clear()           # the server rolled back: start again
+            self.impact_tick = None
+        if tick != self.last_tick:
+            self.risks.append(risk)
         self.last_tick, self.risk, self.debris = tick, risk, debris
+        for t in impact_ticks:
+            if t is not None and t <= tick and (self.impact_tick is None or t > self.impact_tick):
+                self.impact_tick = t
 
-    def held_ticks(self):
-        return 0 if self.since is None else self.last_tick - self.since
+    def median(self):
+        r = sorted(self.risks)
+        return r[len(r) // 2] if r else None
+
+    def quiet_ticks(self):
+        return None if self.impact_tick is None else self.last_tick - self.impact_tick
 
     def passed(self):
-        return self.since is not None and self.held_ticks() >= self.need
+        q = self.quiet_ticks()
+        return bool(self.risks) and self.median() <= self.max_risk and self.debris <= self.max_debris \
+            and (q is None or q >= self.quiet)
 
     def view(self):
-        return {'collision_risk_pct': self.risk, 'orbital_debris_t': self.debris, 'tick': self.last_tick,
-                'gate_ok': self.since is not None, 'held_ticks': self.held_ticks(), 'need_ticks': self.need,
-                'window_pass': self.passed()}
+        return {'collision_risk_pct': self.risk, 'median_risk_pct': self.median(), 'risk_reads': len(self.risks),
+                'orbital_debris_t': self.debris, 'tick': self.last_tick, 'last_impact_tick': self.impact_tick,
+                'quiet_ticks': self.quiet_ticks(), 'gate_ok': self.passed()}
 
 
 def _state(a):
@@ -108,6 +114,7 @@ class Collector:
         self.pulse = None
         self.market = {}
         self.windows = {n: RiskWindow() for n in WATCH_NODES}
+        self.impacts = []
         self.catalog = None
         self.receipts, self.events = deque(maxlen=KEEP), deque(maxlen=KEEP)
         self.lines = deque(maxlen=LOG_KEEP)
@@ -186,7 +193,7 @@ class Collector:
         s = self.status()
         self.note('snapshot', cash_usd=s['cash_usd'], nev_usd=s['nev_usd'], rank=s['rank'], spend_hold=s['spend_hold'],
                   assemblies=[{k: a[k] for k in ('label', 'node', 'health', 'state')} for a in s['assemblies']],
-                  nodes={n: {k: v[k] for k in ('collision_risk_pct', 'orbital_debris_t', 'held_ticks')}
+                  nodes={n: {k: v[k] for k in ('collision_risk_pct', 'median_risk_pct', 'orbital_debris_t', 'gate_ok')}
                          for n, v in s['nodes'].items()},
                   prices={k: v['price_usd'] for k, v in s['market'].items()}, preflight_pass=s['preflight']['pass'])
 
@@ -224,14 +231,18 @@ class Collector:
         changes = []
         with self.lock:
             self.catalog = cat
+            impacts = [i for i in cat.get('recent_impacts') or [] if isinstance(i, dict)]
+            self.impacts = impacts[:8]
             for nid, w in self.windows.items():
                 node = _node(cat, nid)
                 if node:
-                    was = w.since is not None if w.last_tick is not None else None
-                    w.add(cat.get('tick'), node.get('collision_risk_pct'), node.get('orbital_debris_t'))
-                    if was is not None and was != (w.since is not None):
-                        changes.append({'node': nid, 'inside_gate': w.since is not None, 'at_tick': w.last_tick,
-                                        'collision_risk_pct': w.risk, 'orbital_debris_t': w.debris})
+                    was = w.passed() if w.last_tick is not None else None
+                    w.add(cat.get('tick'), node.get('collision_risk_pct'), node.get('orbital_debris_t'),
+                          [i.get('tick') for i in impacts if i.get('node_id') == nid])
+                    if was is not None and was != w.passed():
+                        changes.append({'node': nid, 'inside_gate': w.passed(), 'at_tick': w.last_tick,
+                                        'collision_risk_pct': w.risk, 'median_risk_pct': w.median(),
+                                        'orbital_debris_t': w.debris, 'quiet_ticks': w.quiet_ticks()})
             self.updated['catalog'] = time.time()
         for c in changes:
             self.note('gate', **c)
@@ -252,19 +263,17 @@ class Collector:
                         'fuel_t': a.get('fuel_t'), 'link': a.get('link_tier')})
         return out
 
-    def preflight(self):
-        """The gate scripts/preflight.py applies to the pending tender launch, on the data already collected (no I/O)."""
+    def preflight(self, mission):
+        """The gate scripts/preflight.py applies to a pending launch, on the data already collected (no I/O)."""
         if self.catalog is None or self.cash is None:
-            return {'mission': PENDING, 'pass': False, 'checks': [], 'note': 'waiting for catalog and cash'}
+            return {'mission': mission, 'pass': False, 'checks': [], 'note': 'waiting for catalog and cash'}
         sys.path.insert(0, os.path.join(ROOT, 'scripts'))
         import preflight
-        checks = (preflight.check_destination(self.catalog, PENDING['dest']) + _static_checks(PENDING['site'])
-                  + preflight.check_repair(PENDING['kit'], PENDING['dest'], self.assemblies())
-                  + preflight.check_cash(PENDING['kit'], self.cash))
-        w = self.windows[PENDING['dest']]
-        checks.append((f'{PENDING["dest"]} held the gate {HOLD_TICKS} ticks', w.passed(),
-                       f'{w.held_ticks()} of {HOLD_TICKS} ticks'))
-        return {'mission': PENDING, 'pass': all(ok for _, ok, _ in checks),
+        risks = list(self.windows[mission['dest']].risks) if mission['dest'] in self.windows else None
+        checks = (preflight.check_destination(self.catalog, mission['dest'], risks) + _static_checks(mission['site'])
+                  + preflight.check_repair(mission['kit'], mission['dest'], self.assemblies())
+                  + preflight.check_cash(mission['kit'], self.cash))
+        return {'mission': mission, 'pass': all(ok for _, ok, _ in checks),
                 'checks': [{'name': n, 'ok': bool(ok), 'detail': why} for n, ok, why in checks]}
 
     def status(self):
@@ -283,7 +292,9 @@ class Collector:
                 'home_weather': (self.pulse or {}).get('home_weather'),
                 'market': dict(self.market),
                 'nodes': {n: w.view() for n, w in self.windows.items()},
-                'preflight': self.preflight(),
+                'preflight': self.preflight(PENDING[0]), 'preflight_next': [self.preflight(m) for m in PENDING[1:]],
+                'recent_impacts': [{k: i.get(k) for k in ('tick', 'node_id', 'kind', 'debris_added_t', 'summary')}
+                                   for i in self.impacts],
                 'receipts': list(self.receipts), 'events': list(self.events),
                 'stream_last_seq': self.last_seq,
                 'age_s': {k: round(time.time() - v, 1) for k, v in self.updated.items()},
@@ -453,8 +464,6 @@ def _table(head, rows):
 def render_html(s):
     e = html.escape
     ok = lambda b: ('PASS', 'ok') if b else ('FAIL', 'bad')
-    pf = s['preflight']
-    m = pf['mission']
     parts = [
         '<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="10">',
         '<title>ancientscience ops</title><style>',
@@ -484,15 +493,23 @@ def render_html(s):
     parts.append(_table(['sector', 'clearing price', 'saturation', 'world supply'],
                         [[k, _money(v['price_usd']), _num(v['saturation_ratio']),
                           f'{_num(v["world_supply"], "{:.1f}")} {v["unit"] or ""}'] for k, v in s['market'].items()]))
-    parts.append('<h2>Orbit safety <span class="dim">(gate: risk &le; 25 %, debris &le; 10 t, held 50 ticks)</span></h2>')
-    parts.append(_table(['node', 'collision risk %', 'debris t', 'inside gate', 'held ticks', 'as of tick'],
-                        [[k, _num(v['collision_risk_pct'], '{:.1f}'), _num(v['orbital_debris_t'], '{:.1f}'),
-                          ok(v['gate_ok']), f'{v["held_ticks"]} / {v["need_ticks"]}', _num(v['tick'], '{}')]
-                         for k, v in s['nodes'].items()]))
-    parts.append(f'<h2>Preflight: {e(m["kit"])} on {e(m["lifter"])} &rarr; {e(m["dest"])} ({e(m["site"])}) '
-                 f'<span class="{ok(pf["pass"])[1]}">{ok(pf["pass"])[0]}</span></h2>')
-    parts.append(_table(['check', 'result', 'detail'], [[c['name'], ok(c['ok']), c['detail']] for c in pf['checks']]
-                        or [[pf.get('note', ''), '', '']]))
+    parts.append(f'<h2>Orbit safety <span class="dim">(launch window: median risk &le; {MAX_RISK_PCT:.0f} % over '
+                 f'{RISK_READS} reads, debris &le; {MAX_DEBRIS_T:.0f} t, {QUIET_TICKS} ticks since an impact)</span></h2>')
+    parts.append(_table(['node', 'risk % now', 'median risk %', 'debris t', 'ticks since impact', 'inside window', 'as of tick'],
+                        [[k, _num(v['collision_risk_pct'], '{:.1f}'), _num(v['median_risk_pct'], '{:.1f}'),
+                          _num(v['orbital_debris_t'], '{:.1f}'), _num(v['quiet_ticks'], '{}'), ok(v['gate_ok']),
+                          _num(v['tick'], '{}')] for k, v in s['nodes'].items()]))
+    if s.get('recent_impacts'):
+        parts.append('<h2>Recent impacts <span class="dim">(game-wide, public catalog)</span></h2>')
+        parts.append(_table(['tick', 'node', 'debris +t', 'what'],
+                            [[i.get('tick'), i.get('node_id'), _num(i.get('debris_added_t'), '{:.1f}'), i.get('summary')]
+                             for i in s['recent_impacts']]))
+    for pf in [s['preflight']] + list(s.get('preflight_next') or []):
+        m = pf['mission']
+        parts.append(f'<h2>Preflight: {e(m["kit"])} on {e(m["lifter"])} &rarr; {e(m["dest"])} ({e(m["site"])}) '
+                     f'<span class="{ok(pf["pass"])[1]}">{ok(pf["pass"])[0]}</span></h2>')
+        parts.append(_table(['check', 'result', 'detail'], [[c['name'], ok(c['ok']), c['detail']] for c in pf['checks']]
+                            or [[pf.get('note', ''), '', '']]))
     g = s.get('guard') or {'decisions': []}
     parts.append(f'<h2>Guard decisions <span class="dim">(scripts/guard_v2.py, last {len(g["decisions"])})</span></h2>')
     parts.append(_table(['tick', 'action', 'rule', 'asset', 'inputs'],

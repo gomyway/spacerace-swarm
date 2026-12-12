@@ -35,8 +35,8 @@ guard runs deploy -> repair -> repack: it deploys the tender kit and repairs in 
 is below 0.90, and repacks it when nothing there is below 0.90 or after 6 ticks. With a tender available the health
 stow threshold is 0.75 (R6) instead of 0.80 (R5). The free pulse does not show node inventory, so "the tender has
 >= 0.5 t parts" is the operator's word (--tender-parts-t).
-The shape of catalog `recent_impacts` entries was never captured (the list was empty in every read today): an entry
-counts for a node when its JSON mentions the node id.
+R2 reads catalog `recent_impacts` rows by their `id` and `node_id` (live shape at tick 3414: id, tick, node_id, kind,
+debris_added_t, summary); the list holds only the last few impacts game-wide, so it is read every loop.
 
 One instance (lockfile data/guard.lock), one named operator. Decisions go to data/guard/log.jsonl, one JSON line each
 with tick, asset, action, rule and inputs; spacerace.status_server shows them on /logs. Exits 2 after 5 errors in a row.
@@ -73,6 +73,19 @@ SITE_FOR = {'beam': 'beam_site_v1', 'compute': 'compute_site_v2'}       # D6
 
 def _is_tender(label):
     return 'tender' in str(label or '').lower()
+
+
+def _impact_at(entry, nid):
+    """Catalog recent_impacts rows carry node_id (seen live at tick 3414); fall back to any mention of the node."""
+    if isinstance(entry, dict) and entry.get('node_id'):
+        return entry['node_id'] == nid
+    return nid in json.dumps(entry)
+
+
+def _impact_id(entry):
+    if isinstance(entry, dict) and entry.get('id'):
+        return str(entry['id'])
+    return hashlib.sha1(json.dumps(entry, sort_keys=True).encode()).hexdigest()[:12]
 
 
 def sector_of(label):
@@ -232,8 +245,7 @@ class Guard:
                     if debris > c['debris_max_t']:
                         rules.append('R3')
                     n['debris'] = debris
-                ids = {hashlib.sha1(json.dumps(e, sort_keys=True).encode()).hexdigest()[:12]
-                       for e in obs.get('impacts') or [] if nid in json.dumps(e)}
+                ids = {_impact_id(e) for e in obs.get('impacts') or [] if _impact_at(e, nid)}
                 if n['impacts'] is not None and ids - n['impacts']:
                     rules.append('R2')
                 n['impacts'] = ids if n['impacts'] is None else n['impacts'] | ids
