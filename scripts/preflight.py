@@ -16,7 +16,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 sys.path.insert(0, ROOT)
 
 # Alan's amended window, adopted by Leo on issue #5 (2026-12-12): the old 25% rule sat at leo_return's risk floor.
-MAX_RISK_PCT = 45.0          # median node collision_risk_pct over RISK_READS catalog reads
+MAX_RISK_PCT = 50.0          # median node collision_risk_pct over RISK_READS catalog reads (Leo 14:20 PT: launch at <= 50 %)
 MAX_DEBRIS_T = 4.0           # node orbital_debris_t
 QUIET_TICKS = 20             # no recent_impacts at the destination for this many ticks
 RISK_READS = 10              # live reads for the median (one per tick); 1 when a catalog file is given

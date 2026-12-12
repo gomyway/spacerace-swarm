@@ -46,7 +46,7 @@ LOGGED_KINDS = ('action_receipt', 'event', 'command_queued')
 PENDING = [{'kit': 'beam', 'dest': 'leo_return', 'site': 'beam_site_v1', 'lifter': 'zerog-lifter-1'},
            {'kit': 'tender', 'dest': 'leo_return', 'site': 'compute_site_v2', 'lifter': 'lifter-2 (not built)'}]
 # Alan's amended launch window (scripts/preflight.py is the gate; these mirror it for the node table).
-MAX_RISK_PCT, MAX_DEBRIS_T, QUIET_TICKS, RISK_READS = 45.0, 4.0, 20, 10
+MAX_RISK_PCT, MAX_DEBRIS_T, QUIET_TICKS, RISK_READS = 50.0, 4.0, 20, 10  # Leo 14:20 PT: launch at <= 50 %
 # Launch trigger (issue #5, hack2 proposal v3): the pair flies only when ALL of these hold at the same time.
 TRIGGER = {'min_beam_usd': 150.0, 'min_ticks_left': 2500, 'cutoff_tick': None}   # cutoff None = match end
 TWIN_OK = {'leo_return'}     # flown three times from Woomera; leo_freeflyer needs Alan's transfer twin (--twin-ok)
