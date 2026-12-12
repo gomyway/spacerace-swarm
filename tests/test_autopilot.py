@@ -204,6 +204,54 @@ class AutopilotTest(unittest.TestCase):
                                        ({'deploy': True}, False, True, False), ({}, False, False, False)):
             self.assertEqual(ap.guard_inputs(policy, h, [LIFTER, TENDER], g, hold, stopped)[1], want)
 
+    def test_leo_rule_flies_the_pair_once_in_order_and_only_under_approval(self):
+        import json
+        import types
+        from unittest import mock
+        import spacerace
+        G = {'beamed_energy': {'max_usd': 5000, 'site_id': 'edge-42686', 'tag': 'lb9'},
+             'tender': {'max_usd': 300000, 'cooldown_ticks': 10}, 'deploy': True}
+        state, ran = {}, []
+
+        def fake_run(cmd, **k):
+            ran.append(cmd)
+            return types.SimpleNamespace(returncode=0, stderr='', stdout='')
+
+        def leo(s, st, g=G, **kw):
+            return run(s, [LIFTER], st, grants=g, leo_rule=True, **kw)[1]
+
+        with mock.patch.object(ap, 'grants', lambda path=None: G), mock.patch.object(ap, 'save_state', lambda s: None), \
+                mock.patch.object(ap.subprocess, 'run', fake_run), mock.patch.object(spacerace, 'HOLD', False), \
+                mock.patch.object(ap, 'STOP', '/nonexistent/STOP'):
+            for d in (leo(snap(), state, g={}), leo(snap(), state, stopped=True), leo(snap(risk=60.0), state),
+                      leo(snap(cash=1.4e6), state), leo(snap(tick=8000), state),
+                      leo(snap(), {'fired': {'beamed_energy': {'tick': 1, 'result': 'running'}}})):
+                self.assertIsNone(d['choice'], d['leo_rule'])
+            d = leo(snap(), state)
+            self.assertEqual(d['choice']['step'], 'beamed_energy')
+            with mock.patch.object(ap, 'STOP', __file__):                       # data/STOP blocks the paid step
+                self.assertIn('proposal', ap.act(d, state, auto_paid=True))
+            with mock.patch.object(spacerace, 'HOLD', True):
+                self.assertIn('proposal', ap.act(d, state, auto_paid=True))
+            self.assertEqual(ran, [])
+            self.assertIn('ran', ap.act(d, state, auto_paid=True))
+            self.assertEqual(ran[0][2:], ['launch', '--kit', 'beam', '--lifter', 'zerog-lifter-1', '--tag', 'lb9', '--dest',
+                                          'leo_return', '--no-refuel', '--site', 'beam_site_v1b', '--site-id', 'edge-42686'])
+            self.assertIn('already fired', ap.act(d, json.loads(json.dumps(state)), auto_paid=True))   # after a restart
+            self.assertIsNone(leo(snap(tick=3605), state)['choice'])            # the tender's own cooldown (10 ticks)
+            d = leo(snap(tick=3611), state)
+            self.assertEqual(d['choice']['step'], 'tender')
+            self.assertIn('ran', ap.act(d, state, auto_paid=True))
+            self.assertEqual(ran[1][1:], ['scripts/tender_mission.py', '--execute', '--ok', '--build-lifter'])
+            self.assertIsNone(leo(snap(tick=3700), state)['choice'])
+            self.assertEqual(len(ran), 2)
+        policy, _ = run(snap(), [LIFTER])
+        h = pw.History()
+        h.add(snap())
+        self.assertEqual(ap.guard_inputs(policy, h, [LIFTER], {'deploy': True}, False, False, leo_rule=True), (75.0, True))
+        self.assertEqual(ap.guard_inputs(policy, h, [LIFTER], {'deploy': True, 'beam_floor': 90}, False, True, leo_rule=True),
+                         (90.0, False))
+
 
 if __name__ == '__main__':
     unittest.main()
