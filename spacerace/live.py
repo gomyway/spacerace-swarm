@@ -8,6 +8,9 @@ It PROPOSES ONLY. Each proposal is one JSON line in data/strategist/proposals.js
 server shows them on its page and in /status under "strategist". Nothing here approves or executes anything: a human
 posts the approval on GitHub issue #5 and a human runs the mission script.
 
+Operators can put what the free reads do not show (team decisions, stand results) in data/strategist/notes.txt; it is
+re-read every round and added to the prompt.
+
 Reads: whoami, the company stream, the public catalog, /v1/market/macro and the leaderboard, through an allowlist that
 refuses every other path before the network (so never the metered /v1/company/state or /telemetry). There is no code
 path that POSTs to the match server. The team token is never put in the prompt, the log or the output.
@@ -24,6 +27,7 @@ from spacerace.status_server import ROOT, Collector, Poller
 
 FREE = ('/v1/company/whoami', '/v1/company/stream', '/v1/catalog', '/v1/market/macro', '/v1/leaderboard')
 OUT = os.path.join(ROOT, 'data', 'strategist', 'proposals.jsonl')
+NOTES = os.path.join(ROOT, 'data', 'strategist', 'notes.txt')   # optional operator notes, re-read every round
 MODEL = 'claude-fable-5-2'
 MAX_TOKENS = 2500            # thinking and the answer share it; the answer itself is under 400 tokens
 EVERY_TICKS = 20
@@ -134,9 +138,20 @@ def parse(text):
     return [{**p, 'rank': i + 1} for i, p in enumerate(out[:MAX_PROPOSALS])]
 
 
-def propose(snap, llm):
-    user = ('Snapshot (free reads only, tick %s):\n%s\n\nReturn JSON: {"proposals": [{"rank": 1, "action": "...", '
-            '"reason": "...", "cost_usd": 0}]} with 1 to 3 entries.' % (snap.get('tick'), json.dumps(snap, sort_keys=True)))
+def read_notes(path, limit=3000):
+    """What the operators know that the free reads do not show (team decisions, stand results). Missing file: none."""
+    try:
+        with open(path) as f:
+            return f.read(limit).strip()
+    except OSError:
+        return ''
+
+
+def propose(snap, llm, notes=''):
+    user = ('Snapshot (free reads only, tick %s):\n%s\n\n' % (snap.get('tick'), json.dumps(snap, sort_keys=True))
+            + ('Operator notes (newer than the snapshot where they differ):\n%s\n\n' % notes if notes else '')
+            + 'Return JSON: {"proposals": [{"rank": 1, "action": "...", "reason": "...", "cost_usd": 0}]} '
+              'with 1 to 3 entries.')
     return parse(llm(SYSTEM, user))
 
 
@@ -175,7 +190,7 @@ def run(a, get=None, llm=None, sleep=time.sleep, say=print):
             else:
                 try:
                     llm = llm or claude(a.model, a.max_tokens)
-                    lines = write(a.out, snap, propose(snap, llm), a.model)
+                    lines = write(a.out, snap, propose(snap, llm, read_notes(a.notes)), a.model)
                 except Exception as e:          # one failed call must not stop the loop; try again in N ticks
                     lines = []
                     say(f'tick {snap["tick"]}: no proposals ({type(e).__name__}: {str(e)[:200]})')
@@ -194,6 +209,7 @@ def main(argv=None):
     p.add_argument('--once', action='store_true', help='one snapshot and one call, then exit')
     p.add_argument('--no-llm', action='store_true', help='print the snapshot, do not call Claude')
     p.add_argument('--out', default=OUT, help='proposals file (JSON lines, append-only)')
+    p.add_argument('--notes', default=NOTES, help='operator notes added to every prompt if the file exists')
     p.add_argument('--model', default=MODEL)
     p.add_argument('--max-tokens', type=int, default=MAX_TOKENS)
     p.add_argument('--poll-s', type=float, default=5.0, help='seconds between free-read rounds')

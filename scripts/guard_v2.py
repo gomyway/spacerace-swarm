@@ -10,9 +10,10 @@ scrap_assembly (only for one of our own wrecks, health <= 0.05) and cancel_queue
 bind_site_autonomy behind --allow-deploy (any other action kind raises). It never builds, buys, fuels, launches or
 bids, and never touches a healthy lifter.
 
-SCRAP: any of our off-Earth assets at health <= 0.05 is a wreck; it is scrapped at once (a wreck shatters about 50
-ticks later into 8-14 t of debris that hits our other assets). CANCEL: a deploy the server queued for a later uplink
-pass is cancelled (cancel_queued_command) if a stow trigger fires at its node before it executes.
+SCRAP: any of our off-Earth assets at health <= 0.05 is a wreck; it is scrapped on its second low read (a wreck
+shatters about 50 ticks later into 8-14 t of debris that hits our other assets; scrap cannot be undone). CANCEL: a
+deploy the server queued for a later uplink pass is cancelled (cancel_queued_command) if a stow trigger fires at its
+node before it executes.
 
 STOW (repack_assembly, the same tick, all exposed assets in one batch) on any one of:
   R1 debris at the node jumped >= +0.5 t since the last read      R6 health < 0.75 with a tender (repair below 0.90)
@@ -45,6 +46,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import statistics
 import sys
 import time
@@ -65,10 +67,27 @@ CFG = {
     'health_min': 0.80, 'health_min_tender': 0.75, 'repair_below': 0.90, 'slope_max': -0.006, 'slope_ticks': 5,
     'unknown_ticks': 3, 'stale_ticks': 5, 'price_ticks': 10, 'price_min': {'beam': 250.0, 'compute': 200.0},
     'restow_window': 40, 'receipt_ticks': 2, 'repack_floor': 0.50, 'wreck_health': 0.05, 'tender_cycle_ticks': 6,
+    'wreck_prior_health': 0.30, 'cancel_sends': 5,
     'deploy_quiet_ticks': 30, 'deploy_debris_max_t': 2.0, 'deploy_risk_median_max': 40.0, 'deploy_dwell_ticks': 30,
     'deploy_kit_health': 0.80, 'deploy_health_after_repair': 0.85, 'tender_parts_min_t': 0.5,
 }
 SITE_FOR = {'beam': 'beam_site_v1', 'compute': 'compute_site_v2'}       # D6
+
+
+_FITS = {'repack_assembly': ('repack', 'stow'), 'repair_assembly': ('repair',), 'scrap_assembly': ('scrap',),
+         'cancel_queued_command': ('cancel',), 'deploy_kit': ('deploy',)}
+
+
+def _named(text, name):
+    """Is this id or label in the summary as a whole word? ('asm-1' is not in 'asm-12'.)"""
+    return bool(name) and re.search(r'(?<![\w-])' + re.escape(str(name)) + r'(?![\w-])', text) is not None
+
+
+def _fits(kind, text, receipt):
+    """A receipt can only answer a send of its own kind: 'bound ... to beam-1' does not confirm a repack of beam-1."""
+    kit = receipt.get('created_id')
+    return any(w in text.lower() for w in _FITS.get(kind, ())) \
+        or (kind == 'repack_assembly' and isinstance(kit, str) and kit.startswith('kit-'))
 
 
 def _is_tender(label):
@@ -147,8 +166,10 @@ class Guard:
         self.wrecks = set()      # our off-Earth assets at health <= 0.05: the only things scrap_assembly may name
         self.queued = {}         # command_id -> {'kit_id', 'node', 'label', 'execute_tick'}: deploys awaiting a pass
         self.seen = {}           # assembly_id -> first tick it was seen exposed (tender cycle age)
+        self.sites = {}          # label -> site program of the kit it was deployed from (kept across a repack)
         for k in kits:
             self.kits[k['kit_id']] = dict(k, stow_tick=None)
+            self.sites[k.get('label') or k['kit_id']] = k.get('site')
 
     # ---- helpers
     def _key(self, what):
@@ -179,7 +200,8 @@ class Guard:
         """A stowed tender kit the guard is allowed to cycle (deploy -> repair -> repack)."""
         if self.tender_parts_t < self.cfg['tender_parts_min_t'] or not self.allow_deploy or self.hold:
             return None
-        return next((k for k in self.kits.values() if k['node'] == nid and _is_tender(k.get('label'))), None)
+        return next((k for k in self.kits.values() if k['node'] == nid and _is_tender(k.get('label'))
+                     and k.get('site')), None)
 
     def _damaged(self, nid):
         return [i for i, a in self.asm.items() if a.get('node_id') == nid and self._exposed(a)
@@ -189,6 +211,9 @@ class Guard:
 
     # ---- one tick
     def step(self, obs):
+        if obs.get('tick') is None:                           # a read without a tick: keep the state, do nothing
+            return [], [{'tick': self.tick, 'asset': None, 'action': 'skip', 'rule': 'E0',
+                         'inputs': {'note': 'this read carried no tick'}}]
         c, tick, out, batches = self.cfg, obs['tick'], [], []
         log = lambda action, rule, asset=None, **inputs: out.append(
             {'tick': tick, 'asset': asset, 'action': action, 'rule': rule, 'inputs': inputs})
@@ -209,7 +234,9 @@ class Guard:
                 k['stow_tick'] = tick if k['stow_tick'] is not None else None
         if self.start_tick is None or rollback:
             self.start_tick = tick
-        self.tick, self.epoch = tick, obs.get('epoch', self.epoch)
+        self.tick = tick
+        if obs.get('epoch') is not None:                      # a read without an epoch must not erase the baseline
+            self.epoch = obs['epoch']
 
         # pulse: health is recorded only when the pulse carries it
         fresh = obs.get('assemblies') is not None and obs.get('pulse_tick') is not None \
@@ -259,30 +286,45 @@ class Guard:
             p = (obs.get('prices') or {}).get(sec)
             self.low_price[sec] = self.low_price[sec] + 1 if (p is not None and p < floor) else 0
 
-        self._receipts(obs.get('receipts') or [], log)
+        try:
+            self._receipts(obs.get('receipts') or [], log)
+        except Exception as e:                                # a receipt we cannot read must never stop the stows
+            log('ALERT', 'E1', None, note=f'receipt handling failed: {type(e).__name__}: {str(e)[:120]}')
         for key, p in list(self.pending.items()):             # a send this old was superseded by its resend
             if p['kind'] != 'deploy_kit' and tick - p['tick'] > 3 * c['receipt_ticks']:
                 del self.pending[key]
 
-        # a queued deploy must not land in a node that has just triggered
+        # a queued deploy must not land in a node that has just triggered: cancel, and resend until an OK receipt
         for cmd, q in list(self.queued.items()):
             sec = sector_of(q.get('label'))
             why = node_rules.get(q['node']) or (['R9'] if sec and self.low_price[sec] >= c['price_ticks'] else [])
-            if why:
-                key = self._key('cancel')
-                batches.append((key, [{'kind': 'cancel_queued_command', 'command_id': cmd}]))
-                log('cancel', why[0], q['kit_id'], command_id=cmd, node=q['node'], rules=why, key=key,
-                    execute_tick=q.get('execute_tick'))
+            if why and not q.get('cancel'):
+                q['cancel'] = why
+            if not q.get('cancel'):
+                continue
+            over = q.get('execute_tick') is not None and tick > q['execute_tick'] + c['receipt_ticks']
+            if over or q.get('cancels', 0) >= c['cancel_sends']:
+                log('ALERT', 'E1', q['kit_id'], command_id=cmd, node=q['node'],
+                    note='cancel of the queued deploy was never confirmed; if it deployed, the stow rules take it')
                 del self.queued[cmd]
-                if q['kit_id'] in self.kits:
-                    self.kits[q['kit_id']]['stow_tick'] = tick
+            elif not self._waiting('cancel_queued_command', cmd):
+                key = self._key('cancel')
+                q['cancels'] = q.get('cancels', 0) + 1
+                self.pending[key] = {'kind': 'cancel_queued_command', 'ids': [cmd], 'tick': tick}
+                batches.append((key, [{'kind': 'cancel_queued_command', 'command_id': cmd}]))
+                log('cancel', q['cancel'][0], q['kit_id'], command_id=cmd, node=q['node'], rules=q['cancel'], key=key,
+                    execute_tick=q.get('execute_tick'), send=q['cancels'])
+            if q['kit_id'] in self.kits:
+                self.kits[q['kit_id']]['stow_tick'] = tick
 
-        # our own wrecks are scrapped at once, lifters included: a wreck shatters into debris
+        # our own wrecks are scrapped, lifters included: a wreck shatters into debris. Scrap cannot be undone, so one
+        # read at 0 is not enough: the read before it must also be low (a second wreck read, or health under 0.30)
         self.wrecks = set()
         for i, a in self.asm.items():
             h, node = self.health[i], str(a.get('node_id') or '')
             if node and not node.startswith('earth') and not a.get('in_transit') and h['unknown'] == 0 \
-                    and h['h'] is not None and h['h'] <= c['wreck_health']:
+                    and h['h'] is not None and h['h'] <= c['wreck_health'] \
+                    and len(h['hist']) >= 2 and h['hist'][-2][1] < c['wreck_prior_health']:
                 self.wrecks.add(i)
                 self.want.pop(i, None)
                 if not self._waiting('scrap_assembly', i):
@@ -320,7 +362,8 @@ class Guard:
                 rules.append('E4')                             # the tender is out only while it repairs
             if [r for r in rules if r != 'E4']:
                 self._node(nid)['trigger_tick'] = tick
-            if rules and i not in self.want:
+            w = self.want.get(i)
+            if rules and (w is None or (w['done'] and tick - w.get('done_tick', tick) >= c['receipt_ticks'])):
                 self.want[i] = {'tick': tick, 'rules': rules, 'label': label, 'node': nid, 'health': h['h'], 'done': False}
                 log('stow', rules[0], i, label=label, node=nid, rules=rules, health=h['h'], health_known=known,
                     debris_t=self._node(nid)['debris'], median_risk=self._median_risk(nid), stale_ticks=stale)
@@ -340,7 +383,7 @@ class Guard:
             a = self.asm.get(i)
             if fresh and (a is None or not self._exposed(a)):
                 if not w['done']:
-                    w['done'] = True
+                    w.update(done=True, done_tick=tick)
                     log('stow_confirmed', w['rules'][0], i, label=w['label'], by='gone from the pulse')
                 continue
             if w['done'] and not (a and self._exposed(a)):
@@ -352,10 +395,14 @@ class Guard:
                 log('restow', 'R10', i, label=w['label'], node=w['node'])
             if self._waiting('repack_assembly', i):
                 continue
+            if w.get('queued_until') is not None and tick <= w['queued_until'] + c['receipt_ticks']:
+                continue                                       # the repack waits for its uplink pass: do not pile up
             h = self.health.get(i, {}).get('h')
             if h is not None and h < c['repack_floor']:        # E3
-                log('ALERT', 'E3', i, label=w['label'], node=w['node'], health=h,
-                    note='below the 0.50 repack floor: repair needs a tender; post tick and asset on issue #5')
+                if not w.get('alerted'):
+                    w['alerted'] = True
+                    log('ALERT', 'E3', i, label=w['label'], node=w['node'], health=h,
+                        note='below the 0.50 repack floor: repair needs a tender; post tick and asset on issue #5')
                 if self._tender_at(w['node']) and not self._waiting('repair_assembly', i):
                     key = self._key('repair')
                     self.pending[key] = {'kind': 'repair_assembly', 'ids': [i], 'tick': tick}
@@ -376,35 +423,73 @@ class Guard:
                    for p in self.pending.values())
 
     def _receipts(self, receipts, log):
-        """Receipts carry no idempotency key: match by the asset id or label in the summary, oldest send first."""
+        """Receipts carry no idempotency key: match the asset id or label in the summary as a whole word, and only a
+        summary that fits the kind we sent, oldest send first. A receipt that only says "queued" confirms nothing."""
         for r in receipts:
             text = str(r.get('summary') or '')
+            rtick = r.get('tick') if r.get('tick') is not None else self.tick
+            deferred = bool(r.get('command_id')) and not r.get('created_id') \
+                and not (r.get('execute_tick') is not None and r['execute_tick'] <= rtick)
+            if r.get('command_id') and not text:              # a command_queued packet: no summary, no ok
+                self._queued_packet(r, log)
+                continue
             for key, p in sorted(self.pending.items(), key=lambda kv: kv[1]['tick']):
-                names = [n for i in p['ids'] for n in (i, (self.want.get(i) or {}).get('label'), p.get('label')) if n]
-                hit = [i for i in p['ids'] if any(n in text for n in (i, (self.want.get(i) or {}).get('label')) if n)]
-                if not hit and not any(n in text for n in names):
+                if not _fits(p['kind'], text, r):
+                    continue
+                label_of = lambda i: (self.want.get(i) or {}).get('label') or (self.asm.get(i) or {}).get('label')
+                hit = [i for i in p['ids'] if _named(text, i) or _named(text, label_of(i))]
+                if not hit and not _named(text, p.get('label')):
                     continue
                 for i in hit or p['ids']:
-                    log('receipt', 'E1', i, key=key, kind=p['kind'], ok=bool(r.get('ok')), summary=text[:160])
-                    if p['kind'] == 'repack_assembly' and r.get('ok') and i in self.want:
+                    log('receipt', 'E1', i, key=key, kind=p['kind'], ok=bool(r.get('ok')), summary=text[:160],
+                        queued=deferred)
+                    if p['kind'] == 'repack_assembly' and i in self.want and deferred:
+                        self.want[i]['queued_until'] = r.get('execute_tick') if r.get('execute_tick') is not None \
+                            else self.tick + self.cfg['receipt_ticks']
+                    elif p['kind'] == 'repack_assembly' and r.get('ok') and i in self.want:
                         w = self.want[i]
                         w.update(done=True, done_tick=self.tick)
                         kit = r.get('created_id')
                         if isinstance(kit, str) and kit.startswith('kit-'):
+                            site = self.sites.get(w['label']) or SITE_FOR.get(sector_of(w['label']))
                             self.kits[kit] = {'kit_id': kit, 'node': w['node'], 'label': w['label'], 'health': w['health'],
-                                              'site': SITE_FOR.get(sector_of(w['label'])), 'stow_tick': self.tick}
-                    p['ids'] = [x for x in p['ids'] if x != i]
+                                              'site': site, 'stow_tick': self.tick}
+                    elif p['kind'] == 'cancel_queued_command' and r.get('ok') and i in self.queued:
+                        q = self.queued.pop(i)
+                        if q['kit_id'] in self.kits:
+                            self.kits[q['kit_id']]['stow_tick'] = self.tick
+                    if r.get('ok') and not deferred:           # a refusal keeps the send pending: resend in 2 ticks
+                        p['ids'] = [x for x in p['ids'] if x != i]
                 if p['kind'] == 'deploy_kit':
-                    if r.get('command_id'):                    # deferred to the next uplink pass: still cancellable
-                        self.queued[r['command_id']] = {'kit_id': p['kit_id'], 'label': p['label'],
-                                                        'node': r.get('target_node') or self.kits[p['kit_id']]['node'],
-                                                        'execute_tick': r.get('execute_tick')}
+                    if deferred:                               # deferred to the next uplink pass: still cancellable
+                        self.queued[r['command_id']] = {
+                            'kit_id': p['kit_id'], 'label': p['label'], 'execute_tick': r.get('execute_tick'),
+                            'node': r.get('target_node') or (self.kits.get(p['kit_id']) or {}).get('node')}
                     elif r.get('ok'):
                         self._landed(p['label'], p['kit_id'])
+                    elif p['kit_id'] in self.kits:             # refused: the dwell starts again, no deploy every tick
+                        self.kits[p['kit_id']]['stow_tick'] = self.tick
                     p['ids'] = []
                 if not p['ids']:
-                    del self.pending[key]
+                    self.pending.pop(key, None)                # _landed may have removed it already
                 break
+
+    def _queued_packet(self, r, log):
+        """command_queued: attach it to our oldest pending deploy for that node, so a later trigger can cancel it."""
+        node = r.get('target_node')
+        for key, p in sorted(self.pending.items(), key=lambda kv: kv[1]['tick']):
+            kit_node = (self.kits.get(p.get('kit_id')) or {}).get('node')
+            if p['kind'] == 'deploy_kit' and (node is None or kit_node is None or kit_node == node):
+                self.queued[r['command_id']] = {'kit_id': p['kit_id'], 'label': p['label'], 'node': node or kit_node,
+                                                'execute_tick': r.get('execute_tick')}
+                log('receipt', 'E1', p['kit_id'], key=key, kind=p['kind'], ok=True, queued=True,
+                    command_id=r['command_id'], execute_tick=r.get('execute_tick'))
+                self.pending.pop(key, None)
+                return
+        for i, w in self.want.items():                        # else it is a stow of ours waiting for its pass
+            if not w['done'] and (node is None or w['node'] == node) and self._waiting('repack_assembly', i):
+                w['queued_until'] = r.get('execute_tick') if r.get('execute_tick') is not None \
+                    else self.tick + self.cfg['receipt_ticks']
 
     def _landed(self, label, kit_id=None):
         """A deploy is done when its receipt is OK or its label shows up in the pulse."""
@@ -417,8 +502,16 @@ class Guard:
                 kit_id = kit_id or p['kit_id']
                 del self.pending[key]
         if kit_id and kit_id in self.kits:
+            self.sites[label] = self.kits[kit_id].get('site') or self.sites.get(label)
             del self.kits[kit_id]
             self.deployed[label] = {'tick': self.tick, 'kit_id': kit_id}
+            self._forget_stow(label)
+
+    def _forget_stow(self, label):
+        """We are deploying this label ourselves: its finished stow must not be read as "it came back, stow again"."""
+        for i, w in list(self.want.items()):
+            if w['label'] == label and w['done']:
+                del self.want[i]
 
     def _busy(self, kit_id):
         return any(p['kind'] == 'deploy_kit' and p['kit_id'] == kit_id for p in self.pending.values()) \
@@ -435,6 +528,7 @@ class Guard:
         key = self._key('tender')
         self.pending[key] = {'kind': 'deploy_kit', 'ids': [k['kit_id']], 'tick': self.tick, 'kit_id': k['kit_id'],
                              'label': label}
+        self._forget_stow(label)
         log('tender_cycle', 'E4', k['kit_id'], node=nid, label=label, repair=hurt, key=key)
         return [(key, [{'kind': 'deploy_kit', 'kit_id': k['kit_id'], 'label': label},
                        {'kind': 'bind_site_autonomy', 'assembly_id': label, 'program_id': k['site']}]
@@ -480,6 +574,7 @@ class Guard:
             label, key = k.get('label') or kit_id, self._key('deploy')
             self.pending[key] = {'kind': 'deploy_kit', 'ids': [kit_id], 'tick': tick, 'kit_id': kit_id, 'label': label}
             self.blocked.pop(kit_id, None)
+            self._forget_stow(label)
             batches.append((key, [{'kind': 'deploy_kit', 'kit_id': kit_id, 'label': label},
                                   {'kind': 'bind_site_autonomy', 'assembly_id': label, 'program_id': k['site']},
                                   {'kind': 'repair_assembly', 'assembly_id': label}]))
@@ -507,12 +602,15 @@ class Feed:
         nodes = nodes.values() if isinstance(nodes, dict) else nodes
         sectors = (cat.get('macro_economy') or {}).get('sectors') or {}
         price = lambda sid: (sectors.get(sid) or {}).get('clearing_price_usd')
-        return {'tick': s.get('current_tick', cat.get('tick')), 'epoch': s.get('stream_epoch'),
+        rows = (pulses[-1].get('data') or {}).get('assemblies') if pulses else None
+        tick = s.get('current_tick') if s.get('current_tick') is not None else cat.get('tick')
+        return {'tick': tick, 'epoch': s.get('stream_epoch'),
                 'pulse_tick': pulses[-1].get('tick') if pulses else None,
-                'assemblies': (pulses[-1].get('data') or {}).get('assemblies') or [] if pulses else None,
+                'assemblies': rows if isinstance(rows, list) else None,   # a pulse without the list is no pulse
                 'receipts': [dict(p.get('data') or {}, tick=p.get('tick')) for p in packets
                              if p.get('kind') in ('action_receipt', 'command_queued')],
-                'nodes': {n['id']: {'risk': n.get('collision_risk_pct'), 'debris': n.get('orbital_debris_t')} for n in nodes},
+                'nodes': {n['id']: {'risk': n.get('collision_risk_pct'), 'debris': n.get('orbital_debris_t')}
+                          for n in nodes if isinstance(n, dict) and n.get('id')},
                 'impacts': cat.get('recent_impacts') or [],
                 'prices': {'beam': price('beamed_energy'), 'compute': price('orbital_compute')}}
 
