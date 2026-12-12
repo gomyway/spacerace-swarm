@@ -139,12 +139,15 @@ class Execution(unittest.TestCase):
             self.assertNotEqual(first[0][0], again[0][0])
             self.assertIn('R10', [d['rule'] for d in decisions])
 
-    def test_wreck_is_scrapped_at_once_and_only_a_wreck(self):
+    def test_wreck_is_scrapped_on_its_second_low_read_and_only_a_wreck(self):
         guard = g.Guard()
         fleet = [asm('asm-w', 'compute-sat-1', 0.04), asm('asm-l', 'lifter-2', 0.05),
                  asm('asm-e', 'beam-pad', 0.01, node='earth_woomera'), asm()]
-        batches, decisions = play(guard, [obs(100, fleet)])
-        scrapped = sorted(a['assembly_id'] for _, acts in batches for a in acts if a['kind'] == 'scrap_assembly')
+        once, _ = play(guard, [obs(100, fleet)])               # scrap cannot be undone: one read at 0 is not enough
+        self.assertNotIn('scrap_assembly', [a['kind'] for _, acts in once for a in acts])
+        batches, decisions = play(guard, [obs(101, fleet)])
+        batches = [b for b in batches if b[1][0]['kind'] == 'scrap_assembly']
+        scrapped = sorted(a['assembly_id'] for _, acts in batches for a in acts)
         self.assertEqual(scrapped, ['asm-l', 'asm-w'])
         self.assertEqual(guard.wrecks, {'asm-w', 'asm-l'})
         sent = []
@@ -154,6 +157,22 @@ class Execution(unittest.TestCase):
         self.assertEqual(len(sent), 2)
         with self.assertRaises(PermissionError):
             io.send('k', [{'kind': 'scrap_assembly', 'assembly_id': 'asm-1'}], wrecks=guard.wrecks)
+
+    def test_a_stowed_asset_that_shows_up_exposed_again_is_stowed_again(self):
+        # the stow was "confirmed" only because one pulse lacked the asset; it is back, and debris is rising
+        guard = g.Guard()
+        first, _ = play(guard, [obs(100, [asm(health=0.70)]), obs(101, [])])
+        again, _ = play(guard, [obs(t, debris=6.0) for t in range(102, 106)])
+        self.assertEqual(kinds(first), [['repack_assembly']])
+        self.assertIn(['repack_assembly'], kinds(again))
+
+    def test_a_read_without_an_epoch_does_not_hide_the_next_rollback(self):
+        guard = g.Guard()
+        done = {'tick': 101, 'ok': True, 'summary': 'Repacked asm-1', 'created_id': 'kit-1'}
+        play(guard, [obs(100, [asm(health=0.70)]), obs(101, [], receipts=[done]), obs(102, [], epoch=None)])
+        again, decisions = play(guard, [obs(103, [asm(health=0.70)], epoch=8)])   # epoch 7 -> (none) -> 8
+        self.assertEqual(kinds(again), [['repack_assembly']])
+        self.assertIn('rollback', [d['action'] for d in decisions])
 
 
 KIT = {'kit_id': 'kit-38028', 'node': NODE, 'site': 'compute_site_v2', 'health': 0.85, 'label': 'compute-lt2'}
@@ -197,6 +216,15 @@ class Deploy(unittest.TestCase):
                                             'program_id': 'compute_site_v2'})
         more, _ = play(guard, [obs(131), obs(132)])
         self.assertEqual(more, [])                             # not sent twice while the first is pending
+
+    def test_deploy_receipt_and_an_impact_in_the_same_tick_still_stow(self):
+        guard = g.Guard(kits=[KIT], allow_deploy=True, hold=False)
+        other = [asm('asm-7', 'beam-7')]
+        self.run_quiet(guard, fleet=other)
+        landed = {'tick': 131, 'ok': True, 'summary': "deployed kit kit-38028 as 'compute-lt2' (asm-9) at leo_return"}
+        hit = [{'id': 'imp-9', 'node_id': NODE, 'tick': 131}]
+        batches, _ = play(guard, [obs(131, other, receipts=[landed], impacts=hit)])
+        self.assertEqual(batches[0][1], [{'kind': 'repack_assembly', 'assembly_id': 'asm-7'}])
 
     def test_queued_deploy_is_cancelled_when_a_trigger_fires(self):
         guard = g.Guard(kits=[KIT], allow_deploy=True, hold=False)
