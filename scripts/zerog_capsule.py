@@ -39,8 +39,8 @@ ENTRY_FPA_DEG = -4.0
 CAPSULE_DRY_T = 6.1              # est. frame + deorbit stage dry + ablator (reentry_design.mass_budget is broken:
                                  # spacerace.twin has no _module/_catalog/PROPELLANT on this branch)
 CHUTE_MAX_T = reentry_design.CHUTE_MAX_T
-L2_COST_USD = 426_000.0          # est.: lifter+fuel 284.6k + capsule kit 61.3k (+8% insured) + 5 batches inputs
-L2_MIN_CASH = 1_930_000.0
+L2_COST_USD = 431_300.0          # est.: lifter+fuel 284.6k + capsule kit 61.3k + 8% insurance premium + 5 batches inputs
+L2_MIN_CASH = CASH_FLOOR_FOR_L2 = 1_500_000.0 + 431_300.0
 CASH_FLOOR = 1_500_000.0
 STEP_FRAC = 0.30
 BASE_USD_PER_T = 241_800.0
@@ -183,7 +183,9 @@ def sell_lots(tonnes, bid_usd_per_t, limit=LIMIT_USD_PER_T):
         return []
     out, sold, i = [], 0.0, 0
     while tonnes - sold > 1e-9:
-        q = round(min(LOT_T, tonnes - sold), 3)
+        q = round(min(LOT_T, tonnes - sold), 6)  # 6 dp: clean lots; a sub-micro-tonne remainder ends the loop below
+        if q <= 0:
+            break
         est = bid_usd_per_t / (1 + 0.65 * (sold + q) / QCAP_T)   # est.: price at end of the lot
         if est < limit:
             break

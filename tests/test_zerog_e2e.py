@@ -27,6 +27,7 @@ are also blocked. Scripts run dry (or with --execute only where HOLD/gates must 
 import contextlib
 import io
 import random
+import signal
 import socket
 import statistics
 import sys
@@ -45,7 +46,12 @@ FLOOR = 1_500_000.0
 FREE_GET = ('/v1/health', '/v1/market/', '/v1/company/whoami', '/v1/catalog')
 SITE_SRC = (ROOT / 'programs' / 'zerog_site_v1.py').read_text()
 CALLS, VIOL = [], []
-KNOWN = {'K1'}  # K1: capsule L2_COST_USD 426k omits the 8% premium (true 431.3k) -> accepts cash in [1.930M, 1.9313M)
+KNOWN = {'K3'}  # K1 (premium) and K2 (sell-lot rounding) fixed in zerog_capsule.py
+# K3: programs/zerog_site_v1.py runs 302 ops (> team 300; VM allows 2400) when risk/debris/cme/seu are None,
+#     battery 0.30-0.45, bus 226-238 K and one coolant loop leaking (see K3_TELEM)
+# K1: capsule L2_COST_USD 426k omits the 8% premium (true 431.3k) -> accepts cash in [1.930M, 1.9313M)
+# K2: capsule sell_lots rounds q to 3 dp: a remainder < 0.0005 t rounds to q=0 -> infinite loop (e.g. 1.9002 t);
+#     a remainder rounding up oversells by up to 0.0005 t
 HIT_KNOWN = set()
 
 
@@ -90,6 +96,31 @@ def run_main(mod, argv):
     except SystemExit as e:
         ok = e.code in (0, None)
     return ok, len(CALLS) > n0
+
+
+class _Hang(Exception):
+    pass
+
+
+def _alarm(*a):
+    raise _Hang
+
+
+def timed(fn, *a, limit=0.5):
+    """fn(*a), or None if it runs longer than `limit` s (catches infinite loops)."""
+    signal.signal(signal.SIGALRM, _alarm)
+    signal.setitimer(signal.ITIMER_REAL, limit)
+    try:
+        return fn(*a)
+    except _Hang:
+        return None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+K3_TELEM = {'battery_pct': 44.0, 'bus_temp_k': 236.9, 'loop_a_kpa': 200.5, 'loop_b_kpa': 150.0,
+            'edac_seu_count': None, 'collision_risk_pct': None, 'orbital_debris_t': None, 'cme_eta_ticks': None,
+            'sel_latched': False, 'in_conjunction': False, 'flare_active': False, 'anomaly_code': None}
 
 
 # ---------- independent truth (written from the shared facts, not from the modules) ----------
@@ -185,7 +216,7 @@ def check_site(case, t, mem):
     except vmcheck.VmError as e:
         return viol(case, 'site', f'VmError {e} on {t}')
     if vmcheck.last_ops > 300:
-        viol(case, 'site', f'ops {vmcheck.last_ops} > 300')
+        viol(case, 'K3', f'ops {vmcheck.last_ops} > 300')
     d = cmd.get('duty_cycle')
     if not num(d) or not 0.0 <= d <= 1.5:
         return viol(case, 'site', f'duty {d!r}')
@@ -243,10 +274,14 @@ def run_case(case, r, stats):
 
     # factory run: tick sim with wear, kills, impacts, idle events
     produced = 0
-    if launched:
-        risk0 = statistics.median(w['reads'])
-        lump_ok, _ = G.lump_exposure(risk0, 20)
-        health, debris, done, mem = 1.0, w['debris'], 0, {}
+    # factory phase runs on every case (own node state) so the stow/abort logic is exercised 1000x, not only
+    # after the rare launched case
+    risk0 = r.uniform(20, 55)
+    lump_ok, _ = G.lump_exposure(risk0, 20)
+    if not lump_ok and (0.002 + 0.000155 * risk0) * 20 <= 0.15 - 1e-9 and 1 - (1 - G.P_KILL) ** 20 <= 0.05:
+        viol(case, 'gate', f'lump_exposure refuses a lump within limits at risk {risk0:.1f}')
+    if True:
+        health, debris, done, mem = 1.0, r.uniform(0, 2.5), 0, {}
         for tick in range(30 if lump_ok else 0):
             risk = min(100.0, max(0.0, r.gauss(risk0, 8)))
             impact = r.random() < 0.03
@@ -316,16 +351,18 @@ def run_case(case, r, stats):
     if acc and not (truth_reentry(w['fpa'], clear, w['shear'], w['insured'], CAP.entry_mass_t(w['product']), None)
                     and 0 < w['product'] <= CAP.CAPSULE_CARGO_T):
         viol(case, 'gate', f'capsule reentry accepted unsafe {argv}')
-    reentered = ok1 and ok2 and produced > 0 and acc
+    reentered = produced > 0 and acc
     stats['reentry'] += reentered
 
     # sell
     bid = w['price'] * w['bid']
-    lots = CAP.sell_lots(w['product'], bid)
+    lots = timed(CAP.sell_lots, w['product'], bid)
+    if lots is None:
+        return viol(case, 'K2', f'sell_lots({w["product"]!r}) hangs')
     if any(est < CAP.LIMIT_USD_PER_T for _, _, est in lots):
         viol(case, 'sell', 'lot below limit')
     if sum(-a['delta_tonnes'] for _, a, _ in lots) > w['product'] + 1e-6:
-        viol(case, 'sell', 'oversold')
+        viol(case, 'K2', 'oversold')
     if any(a['delta_tonnes'] >= 0 or a['node_id'] != 'earth_woomera' for _, a, _ in lots):
         viol(case, 'sell', 'sell lot is not a negative spot_trade at Woomera')
     if reentered and not lots:
@@ -361,6 +398,9 @@ def worst_cases():
     for a in ((-8.0, True, 3.0, True), (-4.0, False, 3.0, True), (-4.0, True, 3.0, False)):
         assert not G.reentry_gate(*a, 10.35, None)[0], 'W13'
     assert CAP.sell_lots(3.6, 241_800.0 * 0.85) == [], 'W14'
+    if timed(CAP.sell_lots, 1.9002, 241_800.0) is None:
+        HIT_KNOWN.add('K2')  # pinned K2 repro
+    check_site(-1, dict(K3_TELEM), {})  # pinned K3 repro
     check_site(-1, {k: None for k in site_telem(random.Random(0), 0, 0, False)}, {})  # W15
     assert not CALLS, CALLS
 

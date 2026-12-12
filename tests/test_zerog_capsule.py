@@ -70,9 +70,9 @@ def test_build():
 
 
 def test_build_cash_gate():
-    for cash in (None, 1_929_999, 0.0):
+    for cash in (None, 1_931_299, 0.0):
         assert refused(zc.build_actions, CAT, A(cash=cash))
-    assert zc.cash_gate(1_930_000)[0]
+    assert zc.cash_gate(1_931_300)[0]   # L2 incl. the 8 % premium (K1)
     assert not zc.cash_gate(1_930_000, cost=600_000)[0]   # > 30% and under floor
 
 
