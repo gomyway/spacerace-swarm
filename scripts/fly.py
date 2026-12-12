@@ -29,8 +29,19 @@ from spacerace.client import base_url, load_token  # noqa: E402
 import requests  # noqa: E402
 
 HOME_PAD = 'earth_woomera'
-DEST = 'leo_return'
-AZIMUTH = 46.36                     # Woomera -> 51.64 deg plane, flown 3x: ~176 x 205 km
+DEST = 'leo_return'                 # the default --dest
+# Launch azimuth per node from Woomera (lat -30.955): cos(inc) = cos(lat) * sin(az), docs/server/physics.md s2.
+#   leo_return    inc 51.64 -> 46.36, flown 3x: ~176 x 205 km, no plane change.
+#   leo_freeflyer inc 28.5 is below the pad latitude, so due east is the closest plane: inc 30.955, a 2.455 deg
+#                 plane change (325 m/s by the server formula; with the raise to 560 km ~443 m/s). Twin at az 90,
+#                 13.45 t, 20 seeds: 20/20 SECO with >= 1,736 m/s left on stage 2. NEVER FLOWN: how the server
+#                 charges that penalty is not in the docs.
+AZIMUTH_BY_DEST = {'leo_return': 46.36, 'leo_freeflyer': 90.0}
+AZIMUTH = AZIMUTH_BY_DEST[DEST]
+
+
+def dest_of(a):
+    return getattr(a, 'dest', '') or DEST
 LIFTER_BP = 'bp_starter_lifter_mk1'
 ASCENT = 'gnc-37243'                # ascent_v1, stand-qualified (docs/qualification.md)
 SITE = 'compute_site_v1d'           # every off-Earth assembly MUST have a site program or it cooks
@@ -157,7 +168,7 @@ def cmd_build(api, a):
 def cmd_launch(api, a):
     import preflight
     site = getattr(a, 'site', '') or site_for(a.kit)
-    ok = preflight.run(a.kit, DEST, site, reads=1 if api.dry else preflight.RISK_READS)
+    ok = preflight.run(a.kit, dest_of(a), site, reads=1 if api.dry else preflight.RISK_READS)
     if not ok and not api.dry:
         sys.exit('preflight FAILED: not launching (docs/LESSONS.md)')
     lifter = lifter_of(a)
@@ -166,8 +177,8 @@ def cmd_launch(api, a):
              {'kind': 'bind_flight_software', 'assembly_id': lifter, 'phase': 'ascent', 'program_id': ASCENT},
              {'kind': 'bind_site_autonomy', 'assembly_id': lifter, 'program_id': site_id_of(a)}], f'fuelbind-{a.tag}')
     for attempt in range(8):
-        launch = {'kind': 'launch_transit', 'assembly_id': lifter, 'destination_node': DEST,
-                  'launch_azimuth_deg': AZIMUTH, 'kits': [f'{a.kit}-kit-{a.tag}'], 'weather_override': False}
+        launch = {'kind': 'launch_transit', 'assembly_id': lifter, 'destination_node': dest_of(a),
+                  'launch_azimuth_deg': AZIMUTH_BY_DEST[dest_of(a)], 'kits': [f'{a.kit}-kit-{a.tag}'], 'weather_override': False}
         if SPARE_T[a.kit] > 0:   # the 13.45 t beam kit leaves no room for spares
             launch['cargo'] = {'structural_parts': SPARE_T[a.kit]}
         r = api.act([launch], f'launch-{a.tag}-{attempt}')
@@ -214,11 +225,11 @@ def cmd_scrap(api, a):
 
 def cmd_repair(api, a):
     acts = [{'kind': 'repair_assembly', 'assembly_id': x['assembly_id']} for x in assemblies(api)
-            if x.get('node_id') == DEST and 0.05 < (x.get('health') or 0) < 0.97]
+            if x.get('node_id') == dest_of(a) and 0.05 < (x.get('health') or 0) < 0.97]
     if acts:
         api.act(acts, 'repair')
     else:
-        print('nothing at leo_return below 97% health')
+        print(f'nothing at {dest_of(a)} below 97% health')
 
 
 def main(argv=None):
@@ -228,6 +239,8 @@ def main(argv=None):
     p.add_argument('--tag', default='', help='your initials + a number, e.g. pr1 / ac1 (keeps labels unique)')
     p.add_argument('--lifter', default='', help='label of a lifter already on the pad (e.g. zerog-lifter-1): build the kit only')
     p.add_argument('--dry', action='store_true', help='print every batch and send nothing')
+    p.add_argument('--dest', choices=sorted(AZIMUTH_BY_DEST), default=DEST,
+                   help='orbit node for launch (sets the azimuth: %s) and repair' % AZIMUTH_BY_DEST)
     p.add_argument('--site', default='', help='site program NAME for the preflight (default: by kit, see SITE_BY_KIT)')
     p.add_argument('--site-id', default='', help='the edge-* id upload_site_autonomy returned for that program ($0): '
                    'the server binds by this id, not by the name; launch and deploy refuse to send without it')

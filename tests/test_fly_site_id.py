@@ -41,6 +41,12 @@ class FlySiteIdTest(unittest.TestCase):
         sent = self.run_main(['launch', '--kit', 'beam', '--tag', 't1', '--lifter', 'zerog-lifter-1',
                               '--site-id', 'edge-123'])
         self.assertEqual([x['program_id'] for x in sent if x['kind'] == 'bind_site_autonomy'], ['edge-123'])
+        self.assertEqual([(x['destination_node'], x['launch_azimuth_deg']) for x in sent
+                          if x['kind'] == 'launch_transit'], [('leo_return', 46.36)])
+        sent = self.run_main(['launch', '--kit', 'beam', '--tag', 't1', '--lifter', 'zerog-lifter-1',
+                              '--site-id', 'edge-123', '--dest', 'leo_freeflyer'])
+        self.assertEqual([(x['destination_node'], x['launch_azimuth_deg']) for x in sent
+                          if x['kind'] == 'launch_transit'], [('leo_freeflyer', 90.0)])
         sent = self.run_main(['deploy', '--kit', 'beam', '--tag', 't1', '--site-id', 'edge-123'])
         binds = [(x['assembly_id'], x['program_id']) for x in sent if x['kind'] == 'bind_site_autonomy']
         self.assertEqual(binds, [('beam-t1', 'edge-123'), ('asm-777', 'edge-123')])
