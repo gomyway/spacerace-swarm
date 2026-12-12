@@ -23,7 +23,7 @@ import os
 import sys
 import time
 
-from spacerace.status_server import ROOT, Collector, Poller
+from spacerace.status_server import ROOT, Collector, Poller, add_beam_args, set_beam
 
 FREE = ('/v1/company/whoami', '/v1/company/stream', '/v1/catalog', '/v1/market/macro', '/v1/leaderboard')
 OUT = os.path.join(ROOT, 'data', 'strategist', 'proposals.jsonl')
@@ -213,7 +213,9 @@ def main(argv=None):
     p.add_argument('--model', default=MODEL)
     p.add_argument('--max-tokens', type=int, default=MAX_TOKENS)
     p.add_argument('--poll-s', type=float, default=5.0, help='seconds between free-read rounds')
+    add_beam_args(p)
     a = p.parse_args(argv)
+    set_beam(a)
     try:
         run(a)
     except KeyboardInterrupt:

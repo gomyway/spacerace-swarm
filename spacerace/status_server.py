@@ -621,6 +621,16 @@ def serve(col, host='127.0.0.1', port=PORT):
     return ThreadingHTTPServer((host, port), make_handler(col))
 
 
+def add_beam_args(p):
+    p.add_argument('--beam-site', help=f'site program the beam launch will fly (default {PENDING[0]["site"]})')
+    p.add_argument('--beam-dest', help=f'destination node of the beam launch (default {PENDING[0]["dest"]})')
+
+
+def set_beam(a):
+    """The preflight shown for the beam launch follows the team's choice of program and orbit (issue #5)."""
+    PENDING[0].update({k: v for k, v in (('site', a.beam_site), ('dest', a.beam_dest)) if v})
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--host', default='127.0.0.1', help='bind address (0.0.0.0 to show it on the LAN)')
@@ -630,7 +640,9 @@ def main(argv=None):
     p.add_argument('--ops-log', default=OPS_LOG, help='append receipts/events here as JSON lines')
     p.add_argument('--guard-log', default=GUARD_LOG, help='guard_v2 decision log to show (JSON lines, read-only)')
     p.add_argument('--strategist-log', default=STRATEGIST_LOG, help='spacerace.live proposals to show (read-only)')
+    add_beam_args(p)
     a = p.parse_args(argv)
+    set_beam(a)
     if a.fixture:
         col = load_fixture(Collector(source='fixture:' + os.path.basename(a.fixture), ops_log=None), a.fixture, a.catalog)
         col.tail_guard(a.guard_log)
