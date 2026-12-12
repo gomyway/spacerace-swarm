@@ -1,144 +1,81 @@
-# beam_site_v1: step_site for a solar_power_transmitter (SPT) satellite at leo_return (docs/beam_sat.md).
-# Beamed MWh scale with duty_cycle, so run at MAX_DUTY unless heat, power or a hazard says otherwise.
-# Grammar: no is/try/lambda/class/tuples//=,%=,**=; every telem read tolerates missing/None keys.
-
-EVADE_RISK_PCT = 45.0  # docs/STRATEGY.md section 3: above the LEO background band
-MAX_DUTY = 1.0     # 1.5 = overdrive (heat ~duty^2, wear ~duty^2.6); raise only once the stand/live confirms revenue
-T_SET = 325.0      # bus setpoint; thermal throttle starts at 345 K, runaway damage at 395 K
-T_COLD = 255.0     # below this make heat (beam first, heater if beaming is not allowed)
-RESERVE = 0.30     # battery fraction kept for survival heating
-LOOP_NOM_KPA = 250.0
-LOOP_MIN_KPA = 180.0
-LEAK_KPA = 5.0     # kPa/tick pressure drop treated as a leak
-
-
-def num(telem, k, d):
-    v = telem.get(k, d)
-    if v == None:
-        return d
-    return float(v)
-
-
-def flag(telem, k):
-    v = telem.get(k, False)
-    if v == None:
-        return False
-    return bool(v)
-
-
-def leaking(telem, mem, k):
-    # Low or falling pressure latches the loop as leaking until it is back near nominal.
-    p = num(telem, k, LOOP_NOM_KPA)
-    last = mem.get(k, p)
-    if last == None:
-        last = p
-    mem[k] = p
-    bad = mem.get(k + "_bad", False)
-    if p < LOOP_MIN_KPA or last - p > LEAK_KPA:
-        bad = True
-    elif p >= LOOP_NOM_KPA - 10.0:
-        bad = False
-    mem[k + "_bad"] = bad
-    return bad
-
-
-def coolant(telem, mem):
-    a = leaking(telem, mem, "loop_a_kpa")
-    b = leaking(telem, mem, "loop_b_kpa")
-    if a and not b:
-        return "loop_b"
-    if b and not a:
-        return "loop_a"
-    return "dual"
+# beam_site_v1 (rework): step_site for a solar_power_transmitter bus at leo_return, sized like the stand-proven
+# compute_site_v1e (~300 local ops): straight-line telem reads, no helper calls, no loops.
+# Order: conjunction evasion first (a faulted step latches outputs), then SEL, then duty.
+# Duty: v1e's thermal ramp (325/335/350/375 K) and battery ladder; transmitters off in the dark (LEO is 4 lit / 2 dark
+# ticks, 170 kWh, so dark draw must stay under ~9.8 kW); flare/CME caps duty at 0.2. 'x or d' reads are None-safe.
+EVADE_RISK_PCT = 45.0  # above leo_return's 23-45 % background band (a > 5 % rule evades forever)
 
 
 def step_site(telem, mem):
-    T = num(telem, "bus_temp_k", T_SET)
-    loop = coolant(telem, mem)
-    out = {"coolant_loop": loop, "enabled": True, "priority": 1}
+    cmd = {'enabled': True, 'priority': 1}
+    if telem.get('in_conjunction') or (telem.get('collision_risk_pct') or 0.0) > EVADE_RISK_PCT:
+        cmd['evade_conjunction'] = True
+    if telem.get('sel_latched'):
+        cmd['avionics_power_cycle'] = True
+        cmd['duty_cycle'] = 0.0
+        return cmd
+    b = telem.get('battery_pct')
+    if b == None:
+        b = 100.0
+    if b > 1.5:
+        b = b / 100.0
+    t = telem.get('bus_temp_k') or 290.0
+    h = telem.get('health')
+    if h == None:
+        h = 1.0
+    fault = telem.get('has_active_fault') or (telem.get('anomaly_code') or '') != ''
+    flux = telem.get('solar_flux')
+    dark = flux != None and flux < 0.05  # missing flux = assume lit (site telem may lack generation fields)
 
-    # Single-event latch-up: power cycle, nothing else this tick.
-    if flag(telem, "sel_latched"):
-        out["avionics_power_cycle"] = True
-        out["duty_cycle"] = 0.0
-        return out
+    la = telem.get('loop_a_kpa') or 250.0
+    lb = telem.get('loop_b_kpa') or 250.0
+    loop = 3
+    if la < 200.0 and lb >= 200.0:
+        loop = 2
+    elif lb < 200.0 and la >= 200.0:
+        loop = 1
+    cmd['coolant_loop'] = loop
 
-    flare = flag(telem, "flare_active")
-    eta = num(telem, "cme_eta_ticks", -1.0)
-    safe = flare or (eta >= 0.0 and eta <= 1.0)
-    seu = num(telem, "edac_seu_count", 0.0)
-    out["edac_scrub"] = seu >= 10.0 or (safe and seu >= 2.0)
+    seu = telem.get('edac_seu_count') or 0
+    eta = telem.get('cme_eta_ticks')
+    storm = telem.get('flare_active') or (eta != None and eta >= 0 and eta <= 1)
+    if seu >= 10 or (storm and seu >= 2):
+        cmd['edac_scrub'] = True
 
-    # Dodge on a flagged conjunction, or above the node's normal 23-45 % risk band (the guard stows above ~45 % median;
-    # this covers the ticks before it does). A plain risk > 5 % rule would evade forever at half duty in LEO.
-    evade = flag(telem, "in_conjunction") or num(telem, "collision_risk_pct", 0.0) > EVADE_RISK_PCT
-    out["evade_conjunction"] = evade
+    if dark:
+        # Nothing to beam without sun: transmitters off, battery carries a ~7 kW bus. Repair only when it matters.
+        cmd['enabled'] = False
+        cmd['duty_cycle'] = 0.0
+        rep = (h < 0.75 or fault) and b > 0.6
+        cmd['auto_repair'] = rep
+        cmd['repair_kw'] = 15.0 if rep else 0.0
+        cmd['heater_kw'] = 2.0 if (t < 240.0 and b > 0.4) else 0.0
+        return cmd
 
-    health = num(telem, "health", 1.0)
-    repair = health < 0.9 or flag(telem, "has_active_fault")
-    out["auto_repair"] = repair
-    rep_kw = 0.0
-    if repair:
-        rep_kw = 15.0
-        out["repair_kw"] = rep_kw
-
-    # ---- bus power budget (kW for transmitter draw + heater) ----
-    cap = num(telem, "battery_cap_kwh", 0.0)
-    batt = num(telem, "battery_kwh", cap * num(telem, "battery_pct", 50.0) / 100.0)
-    solar = num(telem, "solar_gen_kw", 0.0) + num(telem, "nuclear_gen_kw", 0.0)
-    ttl = max(1.0, num(telem, "ticks_to_lighting_change", 999.0))
-    if solar < 1.0:
-        allow = (batt - RESERVE * cap) / (ttl * 8.64)
-    else:
-        allow = (batt - 0.5 * cap) / (3.0 * 8.64)
-    budget = solar - num(telem, "base_draw_kw", 7.0) - rep_kw + allow
-    if out["edac_scrub"]:
-        budget -= 5.0
-    if evade:
-        budget -= 40.0 / 8.64
-    full_kw = max(1.0, num(telem, "full_duty_draw_kw", 24.0))
-    heat_full = max(1.0, num(telem, "heat_gen_kw", 136.0))
-
-    need = 0.0
-    if T < T_COLD:
-        need = min(150.0, 8.0 * (T_COLD - T))
-
-    # ---- thermal ceiling: radiator capacity at setpoint (feedforward) + P + I ----
-    rad = num(telem, "heat_reject_kw", 0.0)
-    if loop != "dual":
-        rad = rad * 0.75  # one loop isolated: assume a quarter of the radiator is lost
-    sink = num(telem, "ambient_temp_k", 240.0)
-    envk = num(telem, "env_temp_k", sink)
-    q = rad * (T_SET * T_SET * T_SET * T_SET - sink * sink * sink * sink) / 9.19e9 + 0.02 * (T_SET - envk)
-    i = mem.get("ti", 0.0)
-    if i == None:
-        i = 0.0
-    if T > T_SET - 8.0:  # anti-windup: integrate only near the limit
-        i = min(0.4, max(-0.4, i + 0.004 * (T_SET - T)))
-    mem["ti"] = i
-    if rad > 0.0:
-        d_th = (q - 15.0) / heat_full + 0.01 * (T_SET - T) + i
-    else:
-        d_th = 1.0 + 0.03 * (T_SET - T)
-    if T > 345.0:
-        d_th = min(d_th, 0.0)
-    if d_th > 1.0:
-        d_th = 1.0 + (d_th - 1.0) * 0.5  # overdrive heat grows ~duty^2
-
-    duty = min(MAX_DUTY, d_th)
-    if budget < 0.0:
-        duty = min(duty, max(0.0, 1.0 + budget / full_kw))
-    if safe or evade:
-        duty = min(duty, 0.2 if safe else 0.5)
-    if need > 0.0 and duty < 0.5 and not safe:
-        duty = 0.5  # beaming heat is the cheapest heater
-    duty = max(0.0, duty)
-
-    heater = 0.0
-    if need > duty * heat_full:
-        heater = min(150.0, need - duty * heat_full)
-        if cap > 0.0 and batt < 0.02 * cap and solar < 1.0:
-            heater = 0.0
-    out["duty_cycle"] = duty
-    out["heater_kw"] = heater
-    return out
+    duty = 1.0
+    if b < 0.45:
+        duty = 0.8
+    if b < 0.30:
+        duty = 0.6
+    if b < 0.15:
+        duty = 0.25
+    if t > 325.0:
+        duty = min(duty, 0.8)
+    if t > 335.0:
+        duty = min(duty, 0.55)
+    if t > 350.0:
+        duty = min(duty, 0.3)
+    if t > 375.0:
+        duty = 0.05
+    if storm:
+        duty = min(duty, 0.2)
+    if cmd.get('evade_conjunction'):
+        duty = min(duty, 0.5)
+    if t < 255.0 and duty < 0.5 and not storm:
+        duty = 0.5  # beaming heat is the cheapest heater while the sun is up
+    cmd['duty_cycle'] = duty
+    rep = (h < 0.9 or fault) and b > 0.3
+    cmd['auto_repair'] = rep
+    cmd['repair_kw'] = 15.0 if rep else 0.0
+    cmd['heater_kw'] = 15.0 if (t < 250.0 and b > 0.3) else 0.0
+    return cmd
