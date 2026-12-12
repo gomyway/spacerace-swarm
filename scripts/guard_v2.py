@@ -601,7 +601,7 @@ class Guard:
         nid, label = k['node'], k.get('label') or k['kit_id']
         hurt = self._damaged(nid)
         since = self.tick - (k['stow_tick'] if k['stow_tick'] is not None else self.start_tick)
-        if not hurt or node_rules.get(nid) or self._tender_kit(nid) is None \
+        if not hurt or not self._kit_at_node(k) or node_rules.get(nid) or self._tender_kit(nid) is None \
                 or (k['stow_tick'] is not None and since < self.cfg['receipt_ticks']):
             return []
         key = self._key('tender')
@@ -621,6 +621,15 @@ class Guard:
             log('bind_skipped', 'D6', k['kit_id'], label=label, site=k.get('site'),
                 note='no edge-* id for this kit: nothing is bound, it keeps the program it was packed with '
                      '(a live bind needs SITE = the edge-* id in --kit)')
+
+    def _kit_at_node(self, k):
+        """D7 (Leo's agent, 14:45 PT): a kit is at its node only if the guard stowed it there itself, or one of our lifters
+        sits at that node and is not in transit (it carried the kit up). Without this, a --kit spec for a kit still on
+        the Woomera pad would be deployed on Earth the moment the orbital node calmed down."""
+        if k.get('stow_tick') is not None:
+            return True
+        return any(a.get('node_id') == k['node'] and not a.get('in_transit') and 'lifter' in str(a.get('label') or '').lower()
+                   for a in self.asm.values())
 
     def _deploys(self, node_rules, log):
         c, tick, batches = self.cfg, self.tick, []
@@ -653,6 +662,8 @@ class Guard:
                 why.append('D5 no own asset at the node reports high_gain_pass')
             if not (k.get('site') or k.get('carried')):
                 why.append('D6 no site program known for this bus')
+            if not self._kit_at_node(k):
+                why.append(f'D7 kit not seen at {nid} (no lifter of ours there, not stowed there by the guard)')
             if why:
                 if self.blocked.get(kit_id) != [w.split(' ')[0] for w in why]:
                     self.blocked[kit_id] = [w.split(' ')[0] for w in why]

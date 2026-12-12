@@ -16,10 +16,13 @@ def asm(i='asm-1', label='beam-1', health=0.95, node=NODE, **kw):
     return a
 
 
+LIFTER = asm('asm-L1', label='lifter-t1', health=1.0)   # the lifter that carried the kits up (D7)
+
+
 def obs(tick, assemblies=None, risk=30.0, debris=1.0, impacts=(), beam=360.0, compute=250.0, receipts=(), epoch=7,
         pulse=True):
     return {'tick': tick, 'epoch': epoch, 'pulse_tick': tick if pulse else None,
-            'assemblies': ([asm()] if assemblies is None else assemblies) if pulse else None,
+            'assemblies': ([asm(), LIFTER] if assemblies is None else assemblies) if pulse else None,
             'receipts': list(receipts), 'nodes': {NODE: {'risk': risk, 'debris': debris}}, 'impacts': list(impacts),
             'prices': {'beam': beam, 'compute': compute}}
 
@@ -181,7 +184,7 @@ CALM = dict(risk=30.0, debris=1.0)
 
 class Deploy(unittest.TestCase):
     def run_quiet(self, guard, ticks=31, fleet=None):
-        return play(guard, [obs(100 + k, fleet if fleet is not None else [asm()], **CALM) for k in range(ticks)])
+        return play(guard, [obs(100 + k, fleet if fleet is not None else [asm(), LIFTER], **CALM) for k in range(ticks)])
 
     def blocked(self, decisions):
         return [r.split(' ')[0] for d in decisions if d['action'] == 'deploy_blocked' for r in d['inputs']['reasons']]
@@ -254,17 +257,17 @@ class Deploy(unittest.TestCase):
     def test_tender_cycle_deploy_repair_repack(self):
         tender_kit = {'kit_id': 'kit-38659', 'node': NODE, 'site': 'edge-41631', 'health': 1.0, 'label': 'tender-kit-2'}
         guard = g.Guard(kits=[tender_kit], allow_deploy=True, hold=False, tender_parts_t=1.6)
-        batches, _ = play(guard, [obs(100), obs(101, [asm(health=0.85)])])
+        batches, _ = play(guard, [obs(100), obs(101, [asm(health=0.85), LIFTER])])
         self.assertEqual(kinds(batches), [['deploy_kit']])     # the tender goes up alone
         up = asm('asm-t', 'tender-kit-2', 1.0)
-        batches, decisions = play(guard, [obs(102, [asm(health=0.85), up]), obs(103, [asm(health=0.95), up])])
+        batches, decisions = play(guard, [obs(102, [asm(health=0.85), up, LIFTER]), obs(103, [asm(health=0.95), up, LIFTER])])
         sent = [a for _, acts in batches for a in acts]
         self.assertIn({'kind': 'repair_assembly', 'assembly_id': 'asm-1'}, sent)          # once it is in the pulse
         self.assertIn({'kind': 'bind_site_autonomy', 'assembly_id': 'asm-t', 'program_id': 'edge-41631'}, sent)
         self.assertEqual([(d['tick'], d['rule'], d['asset']) for d in decisions if d['action'] == 'stow'],
                          [(103, 'E4', 'asm-t')])
         self.assertEqual(kinds(batches)[-1], ['repack_assembly'])
-        off, _ = play(g.Guard(kits=[tender_kit], hold=False, tender_parts_t=1.6), [obs(100), obs(101, [asm(health=0.85)])])
+        off, _ = play(g.Guard(kits=[tender_kit], hold=False, tender_parts_t=1.6), [obs(100), obs(101, [asm(health=0.85), LIFTER])])
         self.assertEqual(off, [])                              # no --allow-deploy: the tender stays stowed
 
 
