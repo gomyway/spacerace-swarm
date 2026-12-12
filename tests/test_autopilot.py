@@ -20,11 +20,15 @@ def snap(cash=2.0e6, nev=2.5e6, risk=10.0, beam_supply=20.0, tick=3600):
             'impacts': [], 'leaderboard': [], 'rfps': [], 'contracts': []}
 
 
-def run(s, assets=(), state=None):
+FLY_FF = {'flight_nodes': ['leo_freeflyer']}  # as if the freeflyer ascent twin had passed
+
+
+def run(s, assets=(), state=None, grants=FLY_FF, **kw):
     h = pw.History()
     for i in range(30):  # a clean history so the window is learned open
         h.add(dict(s, tick=s['tick'] - 30 + i))
-    return ap.decide(s, h, list(assets), {} if state is None else state)
+    h.add(s)
+    return ap.decide(s, h, list(assets), {} if state is None else state, grants=grants, **kw)
 
 
 LIFTER = {'label': 'zerog-lifter-1', 'node_id': 'earth_woomera'}
@@ -82,10 +86,73 @@ class AutopilotTest(unittest.TestCase):
         import tempfile
         with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f:
             json.dump({'tender': {'max_usd': 300000}}, f)
-        self.assertTrue(ap.approved('tender', 290000, f.name))
-        self.assertFalse(ap.approved('tender', 310000, f.name))
-        self.assertFalse(ap.approved('beamed_energy', 1, f.name))
-        self.assertFalse(ap.approved('tender', 1, '/nonexistent.json'))
+        self.assertTrue(ap.approved('tender', 290000, path=f.name))
+        self.assertFalse(ap.approved('tender', 310000, path=f.name))
+        self.assertFalse(ap.approved('beamed_energy', 1, path=f.name))
+        self.assertFalse(ap.approved('tender', 1, path='/nonexistent.json'))
+
+
+    def test_expired_approval(self):
+        import json
+        import tempfile
+        with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f:
+            json.dump({'tender': {'max_usd': 300000, 'until_tick': 4000}}, f)
+        self.assertTrue(ap.approved('tender', 1, 3999, path=f.name))
+        self.assertFalse(ap.approved('tender', 1, 4001, path=f.name))
+
+    def test_unverified_flight_path_blocks(self):
+        _, d = run(snap(), [LIFTER, TENDER], grants={})
+        self.assertNotEqual((d.get('choice') or {}).get('name', ''), 'beamed_energy to leo_freeflyer (lifter paid) +tender')
+        self.assertTrue(any('no verified flight path to leo_freeflyer' in w for b in d['top_blocked'] for w in b['why']))
+
+    def test_stop_file_and_endgame_stow_everything(self):
+        for kw, mode in (({'stopped': True}, 'stopped'), ({'score_tick': 3600 + 400}, 'endgame')):
+            policy, d = run(snap(), [LIFTER, TENDER], **kw)
+            self.assertEqual(policy['mode'], mode)
+            self.assertEqual(d['action'], 'hold')
+            self.assertTrue(all(n['stance'] == 'stow' for n in policy['nodes'].values()))
+
+    def test_too_late_to_pay_back(self):
+        _, d = run(snap(), [LIFTER, TENDER], score_tick=3600 + 2000)
+        self.assertEqual(d['action'], 'hold')
+
+    def test_median_and_debris_jump_close_the_window(self):
+        s = snap()
+        h = pw.History()
+        for i in range(30):  # 6 of the last 10 reads above 45 %: the median is outside the window
+            h.add(dict(s, tick=3570 + i, nodes={k: dict(CLEAN, collision_risk_pct=90.0 if i % 10 < 6 else 10.0) for k in s['nodes']}))
+        policy, _ = ap.decide(s, h, [LIFTER, TENDER], {}, grants=FLY_FF)
+        self.assertEqual(policy['nodes']['leo_freeflyer']['stance'], 'stow')
+        h2 = pw.History()
+        for i in range(30):
+            d = 0.0 if i < 25 else 3.5  # a 3.5 t debris jump inside the quiet period
+            h2.add(dict(s, tick=3570 + i, nodes={k: dict(CLEAN, orbital_debris_t=d) for k in s['nodes']}))
+        h2.add(s)
+        policy, _ = ap.decide(s, h2, [LIFTER, TENDER], {}, grants=FLY_FF)
+        self.assertEqual(policy['nodes']['leo_freeflyer']['stance'], 'stow')
+
+    def test_lifter_book_and_tender_launch_are_charged(self):
+        _, d = run(snap(), [LIFTER])
+        for b in d['top_blocked']:
+            extra = (ap.LIFTER_BOOK if '(lifter paid)' in b['name'] else 0) + \
+                    (ap.TENDER_LAUNCH if 'needs a tender launch first' in b['name'] else 0)
+            self.assertEqual(b['edge'], b['nev'] - extra)
+
+    def test_inputs_watch(self):
+        book = {'orders': [{'commodity': 'refined_rare', 'side': 'buy'}, {'commodity': 'metals', 'side': 'sell'}]}
+        self.assertEqual(ap.inputs_for_sale(book), [])
+        book['orders'].append({'commodity': 'water_ice', 'side': 'sell'})
+        self.assertEqual(ap.inputs_for_sale(book), ['water_ice'])
+
+    def test_state_survives_restart(self):
+        import tempfile
+        old = ap.OUT
+        ap.OUT = tempfile.mkdtemp()
+        try:
+            ap.save_state({'peak': 2.6e6, 'last_paid': 3590})
+            self.assertEqual(ap.load_state(), {'peak': 2.6e6, 'last_paid': 3590})
+        finally:
+            ap.OUT = old
 
 
 if __name__ == '__main__':

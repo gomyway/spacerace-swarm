@@ -16,7 +16,7 @@ import time
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 sys.path.insert(0, ROOT)
 
-FREE = ('/v1/catalog', '/v1/market/macro', '/v1/rfps', '/v1/p2p/listings', '/v1/p2p/contracts',
+FREE = ('/v1/catalog', '/v1/market/macro', '/v1/market/orderbook', '/v1/rfps', '/v1/p2p/listings', '/v1/p2p/contracts',
         '/v1/company/whoami', '/v1/leaderboard', '/v1/company/stream')
 POLL_S = 30.0                 # free endpoints cost $0 at any rate; 30 s (~12 ticks) is plenty for these decisions
 US = 'co-36906'
