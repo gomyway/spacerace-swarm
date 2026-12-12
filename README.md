@@ -15,5 +15,6 @@ Offline tests (HTTP and WebSocket stubbed, no network): `python3 -m unittest tes
 `/` is one HTML page (auto-refresh 10 s), `/status` is the same as JSON (tick, cash, NEV, rank, our assemblies, market
 prices, `leo_return` / `leo_freeflyer` risk and debris, the last 50 action receipts and events, the preflight result for
 the pending tender launch) and `/logs` is JSON lines, also appended to `logs/ops.jsonl`. GET only: any write gets 405.
-It reads only the free endpoints (stream, whoami, leaderboard, market, catalog). Offline replay, no token needed:
+It reads only the free endpoints (stream, whoami, leaderboard, market, catalog). Decisions of the repack guard
+(`scripts/guard_v2.py`, `data/guard/log.jsonl`) appear on the page and in `/logs` as they are written. Offline replay, no token needed:
 `python3 -m spacerace.status_server --fixture fixtures/stream-sample.jsonl`

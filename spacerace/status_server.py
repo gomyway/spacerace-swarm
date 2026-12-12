@@ -10,6 +10,9 @@
     GET /logs     newline-delimited JSON of receipts and events (?n=200), also appended to logs/ops.jsonl, plus our
                   own lines: a `snapshot` every minute and a `gate` line when a watched orbit crosses the launch gate
 
+The decisions of scripts/guard_v2.py (data/guard/log.jsonl, one JSON line each) are tailed from disk and shown on
+the page, in /status (`guard`) and in /logs.
+
 It only ever READS, and only the free endpoints: the company stream, whoami, the leaderboard, /v1/market/macro and the
 public catalog. It never calls the metered /v1/company/state or /telemetry and has no code path that POSTs an action.
 Every non-GET request is answered 405. The team token is never placed in any response or log line.
@@ -31,6 +34,8 @@ PORT = 8787
 KEEP = 50                    # receipts and events shown in /status
 LOG_KEEP = 2000              # lines kept in memory for /logs
 OPS_LOG = os.path.join('logs', 'ops.jsonl')
+GUARD_LOG = os.path.join(ROOT, 'data', 'guard', 'log.jsonl')   # scripts/guard_v2.py writes one decision per line
+GUARD_KEEP = 30
 WATCH_NODES = ('leo_return', 'leo_freeflyer')
 SECTORS = ('orbital_compute', 'beamed_energy')
 LOGGED_KINDS = ('action_receipt', 'event', 'command_queued')
@@ -110,6 +115,8 @@ class Collector:
         self.last_seq = 0
         self.errors = {}
         self.updated = {}
+        self.guard = deque(maxlen=GUARD_KEEP)
+        self.guard_log, self.guard_offset = None, 0
         self.ops_log = ops_log
         if ops_log:
             os.makedirs(os.path.dirname(os.path.abspath(ops_log)), exist_ok=True)
@@ -280,8 +287,48 @@ class Collector:
                 'receipts': list(self.receipts), 'events': list(self.events),
                 'stream_last_seq': self.last_seq,
                 'age_s': {k: round(time.time() - v, 1) for k, v in self.updated.items()},
+                'guard': {'log': os.path.basename(self.guard_log or GUARD_LOG),
+                          'last_tick': next((g.get('tick') for g in reversed(self.guard) if g.get('tick') is not None), None),
+                          'decisions': list(self.guard)},
                 'errors': dict(self.errors),
             }
+
+    def tail_guard(self, path=None):
+        """Read the guard's decision log from where we stopped: complete lines only, never re-read, never rewritten.
+
+        A missing file is fine (no guard running); a file shorter than our offset was rotated, so start over."""
+        path = path or self.guard_log or GUARD_LOG
+        with self.lock:
+            if path != self.guard_log:
+                self.guard_log, self.guard_offset = path, 0
+            try:
+                size = os.path.getsize(path)
+                if size < self.guard_offset:
+                    self.guard_offset = 0
+                if size == self.guard_offset:
+                    return 0
+                with open(path, 'rb') as f:
+                    f.seek(self.guard_offset)
+                    chunk = f.read(size - self.guard_offset)
+            except OSError:
+                return 0
+            end = chunk.rfind(b'\n') + 1          # an unterminated last line waits for the next call
+            self.guard_offset += end
+            added = 0
+            for raw in chunk[:end].splitlines():
+                try:
+                    line = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(line, dict):
+                    continue
+                line.setdefault('kind', 'guard')
+                self.lines.append(line)
+                self.guard.append(line)
+                added += 1
+            if added:
+                self.updated['guard'] = time.time()
+            return added
 
     def log_lines(self, n=LOG_KEEP):
         with self.lock:
@@ -323,10 +370,11 @@ class Poller(threading.Thread):
              'leaderboard': '/v1/leaderboard'}
     SNAPSHOT_EVERY = 60.0     # one of our own 'snapshot' lines in the log per minute
 
-    def __init__(self, col, get=None):
+    def __init__(self, col, get=None, guard_log=None):
         super().__init__(daemon=True, name='status-poller')
         self.col, self._get, self.due = col, get, {k: 0.0 for k in self.EVERY}
         self.stop = threading.Event()
+        self.guard_log = guard_log
 
     def get(self, path, params=None):
         if self._get is None:
@@ -369,6 +417,7 @@ class Poller(threading.Thread):
         next_snapshot = 0.0
         while not self.stop.is_set():
             self.once()
+            self.col.tail_guard(self.guard_log)       # a local file read, not a network call
             if time.time() >= next_snapshot and self.col.cash is not None:
                 next_snapshot = time.time() + self.SNAPSHOT_EVERY
                 self.col.snapshot()
@@ -381,6 +430,15 @@ def _money(v):
 
 def _num(v, fmt='{:.2f}'):
     return '-' if v is None else fmt.format(v) if isinstance(v, (int, float)) else str(v)
+
+
+def _brief(d, limit=150):
+    """One short line for a guard decision: dry / operator, then its inputs."""
+    bits = (['dry-run'] if d.get('dry') else []) + ([f'operator {d["operator"]}'] if d.get('operator') else [])
+    inputs = d.get('inputs') if isinstance(d.get('inputs'), dict) else {}
+    bits += [f'{k}={json.dumps(v) if isinstance(v, (dict, list)) else v}' for k, v in inputs.items() if v is not None]
+    text = ', '.join(bits)
+    return text if len(text) <= limit else text[:limit - 1] + '\u2026'
 
 
 def _table(head, rows):
@@ -435,6 +493,14 @@ def render_html(s):
                  f'<span class="{ok(pf["pass"])[1]}">{ok(pf["pass"])[0]}</span></h2>')
     parts.append(_table(['check', 'result', 'detail'], [[c['name'], ok(c['ok']), c['detail']] for c in pf['checks']]
                         or [[pf.get('note', ''), '', '']]))
+    g = s.get('guard') or {'decisions': []}
+    parts.append(f'<h2>Guard decisions <span class="dim">(scripts/guard_v2.py, last {len(g["decisions"])})</span></h2>')
+    parts.append(_table(['tick', 'action', 'rule', 'asset', 'inputs'],
+                        [[d.get('tick'), (d.get('action'), 'bad' if d.get('action') == 'ALERT' else 'ok'),
+                          (d.get('rule'), 'bad' if d.get('action') == 'ALERT' else 'dim'),
+                          (d.get('asset') or '-', 'bad' if d.get('action') == 'ALERT' else 'dim'),
+                          (_brief(d), 'bad' if d.get('action') == 'ALERT' else 'dim')] for d in reversed(g['decisions'])]
+                        or [['no guard decisions yet (start scripts/guard_v2.py)', '', '', '', '']]))
     parts.append(f'<h2>Action receipts <span class="dim">(last {len(s["receipts"])})</span></h2>')
     parts.append(_table(['tick', 'seq', 'ok', 'summary'],
                         [[r.get('tick'), r.get('seq'), ok(r.get('ok')), r.get('summary')] for r in reversed(s['receipts'])]))
@@ -505,12 +571,14 @@ def main(argv=None):
     p.add_argument('--fixture', help='replay a captured stream (JSON lines) instead of reading live')
     p.add_argument('--catalog', help='with --fixture: catalog JSON (default fixtures/v1_catalog.json)')
     p.add_argument('--ops-log', default=OPS_LOG, help='append receipts/events here as JSON lines')
+    p.add_argument('--guard-log', default=GUARD_LOG, help='guard_v2 decision log to show (JSON lines, read-only)')
     a = p.parse_args(argv)
     if a.fixture:
         col = load_fixture(Collector(source='fixture:' + os.path.basename(a.fixture), ops_log=None), a.fixture, a.catalog)
+        col.tail_guard(a.guard_log)
     else:
         col = Collector(source='live', ops_log=a.ops_log)
-        Poller(col).start()
+        Poller(col, guard_log=a.guard_log).start()
     httpd = serve(col, a.host, a.port)
     print(f'status server (read-only) on http://{a.host}:{a.port}/  /status  /logs   source={col.source}', flush=True)
     try:
