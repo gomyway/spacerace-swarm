@@ -15,11 +15,15 @@ import sys
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 sys.path.insert(0, ROOT)
 
-MAX_RISK_PCT = 25.0          # node collision_risk_pct; leo_return hit 100 and destroyed everything
-MAX_DEBRIS_T = 10.0          # node orbital_debris_t
+# Alan's amended window, adopted by Leo on issue #5 (2026-12-12): the old 25% rule sat at leo_return's risk floor.
+MAX_RISK_PCT = 45.0          # median node collision_risk_pct over RISK_READS catalog reads
+MAX_DEBRIS_T = 4.0           # node orbital_debris_t
+QUIET_TICKS = 20             # no recent_impacts at the destination for this many ticks
+RISK_READS = 10              # live reads for the median (one per tick); 1 when a catalog file is given
 MAX_PLANE_CHANGE_DEG = 3.0   # starter lifter has ~0.8 km/s spare in orbit
 CASH_RESERVE_USD = 1_500_000
-COST_USD = {'compute': 470_000, 'tender': 420_000}
+COST_USD = {'compute': 470_000, 'tender': 420_000,
+            'beam': 190_000}   # beam: kit only (bp-39495, 13.45 t); it flies on the already-paid zerog-lifter-1 and fuel
 TWIN_SEEDS = 20
 FAIRING_MAX_Q_KPA = 54.0
 # A site program must have survived ALL of these on the paid autonomy stand, with little wear.
@@ -28,6 +32,8 @@ MIN_STAND_HEALTH = 0.95
 PAD_LAT = -30.955            # earth_woomera
 # Leo waived the repair-tender-first rule for these clean nodes; scripts/guard.py must run instead (repack < 60%).
 TENDER_WAIVED = {'meo_ring': 'Leo, 2026-12-12 (issue #5): 1% risk; guard.py repacks before 50% health'}
+# Per-kit waiver: Leo's ruling for the beam trial is that guard_v2.py replaces the tender-first rule.
+TENDER_WAIVED_KIT = {('beam', 'leo_return'): 'Leo, 2026-12-12 (issue #5): guard_v2.py must run from deploy; tender stays on the ground'}
 
 
 def _catalog(path=None):
@@ -48,16 +54,24 @@ def _node(cat, nid):
     return next((x for x in n if x.get('id') == nid), None)
 
 
-def check_destination(cat, dest):
+def check_destination(cat, dest, risks=None):
     node = _node(cat, dest)
     if not node:
         return [('destination exists', False, f'{dest} not in catalog')]
-    risk, debris = node.get('collision_risk_pct', 100.0), node.get('orbital_debris_t', 1e9)
+    debris = node.get('orbital_debris_t', 1e9)
+    risks = sorted(risks or [node.get('collision_risk_pct', 100.0)])
+    risk = risks[len(risks) // 2]
     inc = (node.get('orbital_elements') or {}).get('inc_deg')
     plane = max(0.0, abs(PAD_LAT) - abs(inc)) if inc is not None else 99.0
+    tick = cat.get('tick', 0)
+    hits = [i for i in (cat.get('recent_impacts') or [])
+            if i.get('node_id') == dest and tick - i.get('tick', -10 ** 9) < QUIET_TICKS]
     return [
-        ('destination collision risk', risk <= MAX_RISK_PCT, f'{dest} {risk:.1f}% (max {MAX_RISK_PCT}%)'),
+        ('destination collision risk', risk <= MAX_RISK_PCT,
+         f'{dest} median {risk:.1f}% over {len(risks)} read(s) (max {MAX_RISK_PCT}%)'),
         ('destination debris', debris <= MAX_DEBRIS_T, f'{debris:.1f} t (max {MAX_DEBRIS_T} t)'),
+        ('destination quiet', not hits,
+         f'no impacts at {dest} in the last {QUIET_TICKS} ticks' if not hits else f"impact at tick {hits[0].get('tick')}"),
         ('plane change from Woomera', plane <= MAX_PLANE_CHANGE_DEG,
          f'{plane:.1f} deg to inc {inc} (max {MAX_PLANE_CHANGE_DEG})'),
     ]
@@ -102,6 +116,8 @@ def check_site(site):
 def check_repair(kit, dest, assemblies):
     if kit == 'tender':
         return [('repair capability at destination', True, 'this kit IS the fabricator')]
+    if (kit, dest) in TENDER_WAIVED_KIT:
+        return [('repair capability at destination', True, f'waived: {TENDER_WAIVED_KIT[(kit, dest)]}')]
     if dest in TENDER_WAIVED:
         return [('repair capability at destination', True, f'waived: {TENDER_WAIVED[dest]}')]
     have = [a for a in assemblies if a.get('node_id') == dest and 'tender' in str(a.get('label', ''))
@@ -115,15 +131,23 @@ def check_cash(kit, cash):
     return [('cash reserve after spend', left >= CASH_RESERVE_USD, f'${left:,.0f} left (min ${CASH_RESERVE_USD:,})')]
 
 
-def run(kit, dest, site, catalog=None, cash=None, assemblies=None):
+def run(kit, dest, site, catalog=None, cash=None, assemblies=None, reads=1):
     cat = _catalog(catalog)
+    risks = None
+    if not catalog and reads > 1:
+        import time
+        risks = [(_node(cat, dest) or {}).get('collision_risk_pct', 100.0)]
+        for _ in range(reads - 1):
+            time.sleep(2.5)
+            cat = _catalog()
+            risks.append((_node(cat, dest) or {}).get('collision_risk_pct', 100.0))
     if cash is None or assemblies is None:
         sys.path.insert(0, os.path.join(ROOT, 'scripts'))
         import fly
         api = fly.Api()
         cash = api.get('/v1/company/whoami').get('cash_usd', 0) if cash is None else cash
         assemblies = fly.assemblies(api) if assemblies is None else assemblies
-    checks = (check_destination(cat, dest) + check_ascent() + check_site(site)
+    checks = (check_destination(cat, dest, risks) + check_ascent() + check_site(site)
               + check_repair(kit, dest, assemblies) + check_cash(kit, cash))
     for name, ok, why in checks:
         print(f"{'PASS' if ok else 'FAIL'}  {name}: {why}")
@@ -135,11 +159,12 @@ def run(kit, dest, site, catalog=None, cash=None, assemblies=None):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--kit', choices=sorted(COST_USD), default='compute')
+    p.add_argument('--reads', type=int, default=RISK_READS, help='live catalog reads for the median risk (one per tick)')
     p.add_argument('--dest', default='leo_freeflyer')
     p.add_argument('--site', default='compute_site_v1d')
     p.add_argument('--catalog', help='offline catalog JSON instead of GET /v1/catalog')
     a = p.parse_args()
-    sys.exit(0 if run(a.kit, a.dest, a.site, a.catalog) else 1)
+    sys.exit(0 if run(a.kit, a.dest, a.site, a.catalog, reads=a.reads) else 1)
 
 
 if __name__ == '__main__':
