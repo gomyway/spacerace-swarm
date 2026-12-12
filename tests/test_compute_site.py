@@ -69,7 +69,8 @@ class TestComputeSite(unittest.TestCase):
         self.assertTrue(step({'edac_seu_count': 10})['edac_scrub'])  # live SEU counts 9..15
         self.assertNotIn('edac_scrub', step({'edac_seu_count': 9}))
         self.assertTrue(step({'in_conjunction': True})['evade_conjunction'])
-        self.assertTrue(step({'collision_risk_pct': 5.1})['evade_conjunction'])
+        self.assertFalse(step({'collision_risk_pct': 35.0}).get('evade_conjunction', False))  # LEO background band
+        self.assertTrue(step({'collision_risk_pct': 45.1})['evade_conjunction'])
         self.assertEqual(step({'bus_temp_k': 380.0})['duty_cycle'], 0.0)
         self.assertGreater(step({'bus_temp_k': 230.0})['heater_kw'], 0.0)
 

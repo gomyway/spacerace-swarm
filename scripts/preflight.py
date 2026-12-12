@@ -15,12 +15,16 @@ import sys
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 sys.path.insert(0, ROOT)
 
-MAX_RISK_PCT = 25.0          # node collision_risk_pct; leo_return hit 100 and destroyed everything
-MAX_DEBRIS_T = 10.0          # node orbital_debris_t
+# Launch window (Alan's amended rule, issue #5): the old 25 % sat on leo_return's ~23 % floor and never opened.
+MAX_RISK_PCT = 45.0          # MEDIAN node collision_risk_pct over RISK_READS catalog reads
+RISK_READS = 10
+MAX_DEBRIS_T = 4.0           # node orbital_debris_t
+QUIET_TICKS = 20             # no recent_impacts entry at the node this recent
 MAX_PLANE_CHANGE_DEG = 3.0   # starter lifter has ~0.8 km/s spare in orbit
 CASH_RESERVE_USD = 1_500_000
-COST_USD = {'compute': 470_000, 'tender': 420_000}
+COST_USD = {'compute': 470_000, 'tender': 420_000, 'beam': 190_000}  # beam: lifter+fuel already paid
 TWIN_SEEDS = 20
+TWIN_PAYLOAD_T = 13.5          # the lifter's full cargo limit, so every kit (beam 13.45 t) is covered
 FAIRING_MAX_Q_KPA = 54.0
 # A site program must have survived ALL of these on the paid autonomy stand, with little wear.
 REQUIRED_SCENARIOS = ['kessler_debris', 'orbital_conjunction', 'cme_storm', 'high_heat']
@@ -48,16 +52,22 @@ def _node(cat, nid):
     return next((x for x in n if x.get('id') == nid), None)
 
 
-def check_destination(cat, dest):
+def check_destination(cat, dest, risk_reads=None):
+    """risk_reads: collision_risk_pct from successive catalog reads (median gates); defaults to this catalog's one."""
     node = _node(cat, dest)
     if not node:
         return [('destination exists', False, f'{dest} not in catalog')]
-    risk, debris = node.get('collision_risk_pct', 100.0), node.get('orbital_debris_t', 1e9)
+    reads = sorted(risk_reads or [node.get('collision_risk_pct', 100.0)])
+    risk, debris = reads[len(reads) // 2], node.get('orbital_debris_t', 1e9)
+    tick = cat.get('tick', 0)
+    hits = [i for i in cat.get('recent_impacts') or [] if i.get('node_id') == dest and tick - i.get('tick', 0) < QUIET_TICKS]
     inc = (node.get('orbital_elements') or {}).get('inc_deg')
     plane = max(0.0, abs(PAD_LAT) - abs(inc)) if inc is not None else 99.0
     return [
-        ('destination collision risk', risk <= MAX_RISK_PCT, f'{dest} {risk:.1f}% (max {MAX_RISK_PCT}%)'),
+        ('destination collision risk', risk <= MAX_RISK_PCT,
+         f'{dest} median {risk:.1f}% of {len(reads)} reads (max {MAX_RISK_PCT}%)'),
         ('destination debris', debris <= MAX_DEBRIS_T, f'{debris:.1f} t (max {MAX_DEBRIS_T} t)'),
+        ('destination quiet', not hits, f'{len(hits)} impacts at {dest} in the last {QUIET_TICKS} ticks'),
         ('plane change from Woomera', plane <= MAX_PLANE_CHANGE_DEG,
          f'{plane:.1f} deg to inc {inc} (max {MAX_PLANE_CHANGE_DEG})'),
     ]
@@ -70,13 +80,13 @@ def check_ascent(program='programs/ascent_v1.py'):
     problems = lint(src)
     fails = []
     for seed in range(TWIN_SEEDS):
-        o = twin.simulate_ascent(src, seed)
+        o = twin.simulate_ascent(src, seed, payload_t=TWIN_PAYLOAD_T)
         ok = (o.get('seco') and o['periapsis_km'] >= 145 and o['eccentricity'] < 0.22
               and o['max_q_kpa'] < FAIRING_MAX_Q_KPA)
         if not ok:
             fails.append(seed)
     return [('ascent program lint', not problems, '; '.join(problems) or 'clean'),
-            (f'ascent twin {TWIN_SEEDS} seeds', not fails, f'failed seeds {fails}' if fails else 'all reach orbit')]
+            (f'ascent twin {TWIN_SEEDS} seeds at {TWIN_PAYLOAD_T} t cargo', not fails, f'failed seeds {fails}' if fails else 'all reach orbit')]
 
 
 def check_site(site):
@@ -117,13 +127,19 @@ def check_cash(kit, cash):
 
 def run(kit, dest, site, catalog=None, cash=None, assemblies=None):
     cat = _catalog(catalog)
+    reads = [(_node(cat, dest) or {}).get('collision_risk_pct', 100.0)]
+    while not catalog and len(reads) < RISK_READS:  # ~1 read per 2.5 s tick, free
+        import time
+        time.sleep(2.6)
+        cat = _catalog()
+        reads.append((_node(cat, dest) or {}).get('collision_risk_pct', 100.0))
     if cash is None or assemblies is None:
         sys.path.insert(0, os.path.join(ROOT, 'scripts'))
         import fly
         api = fly.Api()
         cash = api.get('/v1/company/whoami').get('cash_usd', 0) if cash is None else cash
         assemblies = fly.assemblies(api) if assemblies is None else assemblies
-    checks = (check_destination(cat, dest) + check_ascent() + check_site(site)
+    checks = (check_destination(cat, dest, reads) + check_ascent() + check_site(site)
               + check_repair(kit, dest, assemblies) + check_cash(kit, cash))
     for name, ok, why in checks:
         print(f"{'PASS' if ok else 'FAIL'}  {name}: {why}")
