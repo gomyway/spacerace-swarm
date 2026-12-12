@@ -44,7 +44,7 @@ class StatusServerTest(unittest.TestCase):
         self.assertEqual([(a['label'], a['node'], a['health'], a['state']) for a in s['assemblies']],
                          [('lifter-2', 'leo_return', 0.42, 'fault'), ('compute-sat-1', 'leo_return', 0.51, 'operating')])
         self.assertEqual((len(s['receipts']), len(s['events'])), (31, 50))
-        self.assertFalse(s['preflight']['pass'])               # compute_site_v2 has no stand runs on record
+        self.assertTrue(s['preflight']['pass'])                # beam_site_v1b: 4/4 stands on record (ef0a4f7), fixture window clean
         self.assertEqual(set(s['market']), {'orbital_compute', 'beamed_energy'})
         self.assertIn('collision_risk_pct', s['nodes']['leo_return'])
         logs = call(col, 'GET', '/logs')[1].splitlines()
