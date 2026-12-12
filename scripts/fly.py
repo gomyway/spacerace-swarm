@@ -162,6 +162,10 @@ def main():
     p.add_argument('--kit', choices=sorted(KITS), default='compute')
     p.add_argument('--tag', default='', help='your initials + a number, e.g. pr1 / ac1 (keeps labels unique)')
     a = p.parse_args()
+    if a.phase in ('build', 'launch', 'deploy'):
+        sys.exit('HOLD (Leo, 2026-12-12 12:25 PT): no spending. leo_return is a Kessler debris field '
+                 '(46 t, 100% collision risk) that destroyed compute-sat-1 and tender-1. Only `status` and '
+                 '`repair` run until Leo lifts the hold; see docs/PLAYBOOK.md.')
     if a.phase in ('build', 'launch', 'deploy') and not a.tag:
         p.error('--tag is required for build/launch/deploy (e.g. --tag pr1)')
     {'status': cmd_status, 'build': cmd_build, 'launch': cmd_launch,
