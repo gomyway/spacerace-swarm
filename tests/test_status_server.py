@@ -1,0 +1,78 @@
+"""The judge-facing status server is read-only and reads only free endpoints (no network: fixture + stub)."""
+import io
+import json
+import os
+import unittest
+
+from spacerace import status_server as ss
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+FIXTURE = os.path.join(ROOT, 'fixtures', 'stream-sample.jsonl')
+FREE = {'/v1/company/stream', '/v1/company/whoami', '/v1/catalog', '/v1/market/macro', '/v1/leaderboard'}
+
+
+class _Sock:
+    """An in-memory request: the handler runs without any socket."""
+
+    def __init__(self, raw):
+        self.rfile, self.out = io.BytesIO(raw), io.BytesIO()
+
+    def makefile(self, mode, *a):
+        return self.rfile
+
+    def send(self, data):
+        self.out.write(data)
+        return len(data)
+
+    sendall = send
+
+
+def call(col, method, path):
+    sock = _Sock(f'{method} {path} HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n'.encode())
+    ss.make_handler(col)(sock, ('127.0.0.1', 0), None)
+    head, _, body = sock.out.getvalue().partition(b'\r\n\r\n')
+    return int(head.split()[1]), body.decode()
+
+
+class StatusServerTest(unittest.TestCase):
+    def test_fixture_status_and_405_on_writes(self):
+        col = ss.load_fixture(ss.Collector(source='fixture'), FIXTURE)
+        code, body = call(col, 'GET', '/status')
+        s = json.loads(body)
+        self.assertEqual((code, s['tick'], s['cash_usd'], s['spend_hold']), (200, 1326, 3457690.35, True))
+        self.assertEqual([(a['label'], a['node'], a['health'], a['state']) for a in s['assemblies']],
+                         [('lifter-2', 'leo_return', 0.42, 'fault'), ('compute-sat-1', 'leo_return', 0.51, 'operating')])
+        self.assertEqual((len(s['receipts']), len(s['events'])), (31, 50))
+        self.assertFalse(s['preflight']['pass'])               # compute_site_v2 has no stand runs on record
+        self.assertEqual(set(s['market']), {'orbital_compute', 'beamed_energy'})
+        self.assertIn('collision_risk_pct', s['nodes']['leo_return'])
+        logs = call(col, 'GET', '/logs')[1].splitlines()
+        self.assertEqual((len(logs), json.loads(logs[-1])['kind']), (104, 'event'))
+        self.assertIn('compute-sat-1', call(col, 'GET', '/')[1])
+        for method in ('POST', 'PUT', 'DELETE', 'PATCH'):
+            self.assertEqual(call(col, method, '/status')[0], 405)
+
+    def test_live_poller_reads_only_free_endpoints(self):
+        asked = []
+
+        def get(path, params=None):
+            asked.append(path)
+            return 200, {'packets': [], 'latest_seq': 0, 'leaderboard': [], 'nodes': [], 'tick': 1}
+
+        poller = ss.Poller(ss.Collector(source='test'), get=get)
+        for now in (0.0, 100.0, 200.0):
+            poller.once(now)
+        self.assertEqual(set(asked), FREE)
+
+    def test_risk_window_needs_50_unbroken_ticks(self):
+        w = ss.RiskWindow()
+        for t in range(100, 160, 5):
+            w.add(t, 20.0, 1.0)
+        self.assertTrue(w.passed())
+        w.add(160, 31.8, 2.6)                                  # the flicker seen live on 2026-12-12
+        w.add(165, 20.0, 1.0)
+        self.assertEqual((w.passed(), w.held_ticks()), (False, 0))
+
+
+if __name__ == '__main__':
+    unittest.main()

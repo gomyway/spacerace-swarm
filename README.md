@@ -7,3 +7,13 @@ Run on a Mac (token in `SPACERACE_API_TOKEN` or `~/.spacerace_team_token`; DB at
     python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt && python3 -m spacerace.daemon
 
 Offline tests (HTTP and WebSocket stubbed, no network): `python3 -m unittest tests.test_offline -v`
+
+## Live status for judges (read-only)
+
+    python3 -m spacerace.status_server            # http://127.0.0.1:8787/  (add --host 0.0.0.0 to share on the LAN)
+
+`/` is one HTML page (auto-refresh 10 s), `/status` is the same as JSON (tick, cash, NEV, rank, our assemblies, market
+prices, `leo_return` / `leo_freeflyer` risk and debris, the last 50 action receipts and events, the preflight result for
+the pending tender launch) and `/logs` is JSON lines, also appended to `logs/ops.jsonl`. GET only: any write gets 405.
+It reads only the free endpoints (stream, whoami, leaderboard, market, catalog). Offline replay, no token needed:
+`python3 -m spacerace.status_server --fixture fixtures/stream-sample.jsonl`
