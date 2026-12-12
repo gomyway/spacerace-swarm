@@ -184,16 +184,18 @@ class AutopilotTest(unittest.TestCase):
         self.assertNotIn('--allow-deploy', started[-1])
         t[0] = 30.0
         self.assertIn('running', sup.step(190.0, False))          # small move: keep the guard
-        self.assertIn('restart', sup.step(210.0, False))          # > FLOOR_STEP: new floor
+        self.assertIn('running', sup.step(210.0, False))          # big move but < MIN_RESTART_S since start: keep it
+        t[0] = ap.MIN_RESTART_S + 1
+        self.assertIn('restart', sup.step(210.0, False))          # > FLOOR_STEP and spaced: new floor
         self.assertIn('beam=210', started[-1])
-        t[0] = 60.0
+        t[0] = ap.MIN_RESTART_S + 2
         sup.step(210.0, True)                                     # permission change restarts with --allow-deploy
         self.assertIn('--allow-deploy', started[-1])
         sup.child.code = 1                                        # dies at once (another guard holds the lock)
-        t[0] = 61.0
+        t[0] = ap.MIN_RESTART_S + 3
         self.assertIn('retry', sup.step(210.0, True))
         self.assertIn('backoff', sup.step(210.0, True))
-        t[0] = 61.0 + ap.GUARD_BACKOFF_S + 1
+        t[0] = ap.MIN_RESTART_S + 3 + ap.GUARD_BACKOFF_S + 1
         self.assertIn('start', sup.step(210.0, True))
 
     def test_guard_deploy_only_when_everything_allows(self):
@@ -203,6 +205,38 @@ class AutopilotTest(unittest.TestCase):
         for g, hold, stopped, want in (({'deploy': True}, False, False, True), ({'deploy': True}, True, False, False),
                                        ({'deploy': True}, False, True, False), ({}, False, False, False)):
             self.assertEqual(ap.guard_inputs(policy, h, [LIFTER, TENDER], g, hold, stopped)[1], want)
+
+
+    def test_leo_rule_appraisal_is_advisory(self):
+        # a negative edge no longer blocks; it is reported as advisory (Leo's tiebreak, issue #5)
+        _, d = run(snap(beam_supply=400.0), [LIFTER, TENDER])
+        rows = [b for b in d['top_blocked'] if 'leo_freeflyer' in b['name']]
+        self.assertTrue(any(b['advisory'] for b in rows))
+        self.assertFalse(any('NEV edge' in w for b in rows for w in b['why']))
+
+    def test_launch_window_is_50_percent_median(self):
+        policy, _ = run(snap(risk=48.0), [LIFTER, TENDER])
+        self.assertTrue(policy['nodes']['leo_freeflyer']['launch_window_open'])
+        policy, _ = run(snap(risk=55.0), [LIFTER, TENDER])
+        self.assertFalse(policy['nodes']['leo_freeflyer']['launch_window_open'])
+
+    def test_human_mission_on_pad_blocks_paid(self):
+        human = {'label': 'beam-kit-pr1', 'node_id': 'earth_woomera'}
+        self.assertEqual(ap.pad_foreign([LIFTER, human]), ['beam-kit-pr1'])
+        self.assertEqual(ap.pad_foreign([LIFTER, {'label': 'beam-kit-ap1', 'node_id': 'earth_woomera'}]), [])
+        _, d = run(snap(), [LIFTER, TENDER, human])
+        self.assertEqual(d['action'], 'hold')
+        self.assertTrue(any('human-fired' in w for b in d['top_blocked'] for w in b['why']))
+
+    def test_unknown_mission_blocks_until_cleared(self):
+        _, d = run(snap(), [LIFTER, TENDER], {'mission_unknown': 'timeout: fly.py launch'})
+        self.assertEqual(d['action'], 'hold')
+
+    def test_leo_floor_overrides_break_even(self):
+        policy, _ = run(snap(), [LIFTER, TENDER])
+        h = pw.History()
+        h.add(snap())
+        self.assertEqual(ap.guard_inputs(policy, h, [LIFTER, TENDER], {'beam_floor': 150}, False, False)[0], 150.0)
 
 
 if __name__ == '__main__':

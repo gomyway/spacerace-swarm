@@ -68,6 +68,10 @@ ZERO_G_INPUTS = ('refined_rare', 'water_ice')
 OUT = os.path.join(ROOT, 'data', 'autopilot')
 STOP = os.path.join(ROOT, 'data', 'STOP')
 FLOOR_STEP = 10.0             # $/MWh: restart the guard with a new beam floor only past this move
+MIN_RESTART_S = 300.0         # never restart a running guard for a floor change more often than this
+LAUNCH_WINDOW_RISK = 50.0     # Leo's tiebreak (issue #5, 22:20Z): launch on the window alone at <= 50 % median risk;
+                              # the appraisal and the break-even rule are advisory, logged and alerted, not gates
+AP_TAG = 'ap1'                # labels the autopilot's own missions create (fly.py --tag)
 GUARD_BACKOFF_S = 60.0        # a guard that exits within 10 s (lock held elsewhere, bad args) is retried after this
 # Live commands per step, run in order only under a standing approval (each script re-checks HOLD and preflight).
 # fly.py sends unless --dry; tender_mission.py needs --execute --ok. Never fly.py status (metered).
@@ -126,7 +130,9 @@ def decide(snap, hist, assets, state, score_tick=10_080, stopped=False, grants=N
         risk = 100.0 if n['risk_now'] is None else n['risk_now']   # not `or`: 0.0 is a real reading
         debris = 1e9 if n['debris_t'] is None else n['debris_t']
         hist_ok, n['median_risk'], n['max_debris_t'] = window(hist, nid, best)
-        n['window_open'] = hist_ok and risk <= best and debris <= pw.WINDOW_DEBRIS
+        n['window_open'] = hist_ok and risk <= best and debris <= pw.WINDOW_DEBRIS          # deploy (guard) window
+        launch_ok = window(hist, nid, LAUNCH_WINDOW_RISK)[0]
+        n['launch_window_open'] = launch_ok and debris <= pw.WINDOW_DEBRIS                 # Leo's launch rule
         n['stance'] = 'may_deploy' if mode == 'normal' and n['window_open'] else 'stow'
     policy = {'tick': tick, 'mode': mode, 'drawdown': round(drawdown, 3), 'ticks_left': left, 'nodes': nodes}
 
@@ -140,10 +146,12 @@ def decide(snap, hist, assets, state, score_tick=10_080, stopped=False, grants=N
         edge = o['nev_delta_usd'] - (LIFTER_BOOK if '(lifter paid)' in o['name'] else 0) - (TENDER_LAUNCH if needs_tender else 0)
         spend = o['cash_usd'] + (TENDER_LAUNCH if needs_tender else 0)
         o = dict(o, edge_usd=edge, spend_usd=spend)
+        advisory = []  # Leo's tiebreak: these are reported, not gates
         if edge <= MIN_EDGE:
-            why.append(f"NEV edge {edge:+,} <= {MIN_EDGE:,} (after lifter book / tender launch)")
+            advisory.append(f"NEV edge {edge:+,} <= {MIN_EDGE:,} (after lifter book / tender launch)")
         if o.get('deploy_rule_usd_per_tick') is not None and o['deploy_rule_usd_per_tick'] <= 0:
-            why.append(f"price under break-even ({o['deploy_rule_usd_per_tick']}/tick)")
+            advisory.append(f"price under break-even ({o['deploy_rule_usd_per_tick']}/tick): guard may not deploy "
+                            f"unless approvals.json sets beam_floor")
         if cash - spend < CASH_FLOOR:
             why.append(f"cash after ${cash - spend:,.0f} < floor")
         if spend > MAX_SPEND_FRAC * cash:
@@ -153,8 +161,13 @@ def decide(snap, hist, assets, state, score_tick=10_080, stopped=False, grants=N
         if left < MIN_TICKS_LEFT:
             why.append(f'{left} ticks to the score < {MIN_TICKS_LEFT}')
         node = o['name'].split(' to ')[-1].split(' ')[0]
-        if not nodes.get(node, {}).get('window_open', False):
-            why.append(f'{node} outside its window')
+        if not nodes.get(node, {}).get('launch_window_open', False):
+            why.append(f'{node} outside the launch window (median <= {LAUNCH_WINDOW_RISK:.0f} %, debris <= 4 t, 20 quiet ticks)')
+        if pad_foreign(assets):
+            why.append('a human-fired mission is on the pad (%s): autopilot does not launch alongside it' % ', '.join(pad_foreign(assets)))
+        if state.get('mission_unknown'):
+            why.append('last paid mission ended unknown (%s): clear state.json mission_unknown after checking receipts'
+                       % state['mission_unknown'])
         if node not in flight_nodes:
             why.append(f'no verified flight path to {node}')
         if tick - state.get('last_paid', -10 ** 9) < COOLDOWN:
@@ -166,7 +179,9 @@ def decide(snap, hist, assets, state, score_tick=10_080, stopped=False, grants=N
         if not why:
             res = o['name'].split(' to ')[0]
             choice = choice or dict(o, step=res, mission=MISSIONS.get(res))
-        blocked.append({'name': o['name'], 'nev': o['nev_delta_usd'], 'edge': edge, 'why': why})
+        if not why and advisory and choice is not None and choice['name'] == o['name']:
+            choice['advisory'] = advisory
+        blocked.append({'name': o['name'], 'nev': o['nev_delta_usd'], 'edge': edge, 'why': why, 'advisory': advisory})
     decision = {'tick': tick, 'mode': mode, 'action': 'hold' if not choice else 'propose',
                 'choice': choice, 'top_blocked': blocked[:5]}
     return policy, decision
@@ -209,7 +224,8 @@ class GuardSupervisor:
             if quick:
                 self.wait_until = now + GUARD_BACKOFF_S
                 return 'guard exited at once (lock held by another guard?); retry in %.0f s' % GUARD_BACKOFF_S
-        if self.child is not None and (abs(floor - self.floor) > FLOOR_STEP or deploy != self.deploy):
+        if self.child is not None and (deploy != self.deploy or
+                                       (abs(floor - self.floor) > FLOOR_STEP and now - self.started >= MIN_RESTART_S)):
             self._stop()
             why = 'restart: floor %.0f -> %.0f, deploy %s -> %s' % (self.floor, floor, self.deploy, deploy)
         elif self.child is not None:
@@ -230,8 +246,17 @@ def guard_inputs(policy, hist, assets, grants_, hold, stopped):
     n = policy['nodes'].get(node, {})
     risk = n.get('median_risk') if n.get('median_risk') is not None else n.get('risk_now')
     floor = beam_floor(risk, hist.hit_rate(node), tender=node in tenders_at(assets))
+    if isinstance(grants_.get('beam_floor'), (int, float)):  # Leo's explicit floor for this flight (option b)
+        floor = float(grants_['beam_floor'])
     deploy = bool(grants_.get('deploy')) and not hold and not stopped and policy['mode'] == 'normal'
     return floor, deploy
+
+
+def pad_foreign(assets):
+    """Lifters / kits on an Earth pad that the autopilot did not create (labels without AP_TAG): a human mission."""
+    return sorted(str(a.get('label')) for a in assets if str(a.get('node_id', '')).startswith('earth')
+                  and any(w in str(a.get('label', '')).lower() for w in ('lifter-', 'beam-kit', 'tender', 'kit-'))
+                  and AP_TAG not in str(a.get('label', '')) and str(a.get('label', '')) != 'zerog-lifter-1')
 
 
 def tenders_at(assets):
@@ -277,8 +302,15 @@ def act(decision, state, auto_paid):
     state['last_paid'] = decision['tick']  # set before running: a crash mid-mission must not retry it next poll
     save_state(state)
     for cmd in mission:
-        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=900)
+        try:
+            r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=900)
+        except subprocess.TimeoutExpired:
+            state['mission_unknown'] = 'timeout: ' + ' '.join(cmd)  # never retried automatically: check receipts
+            save_state(state)
+            return 'UNKNOWN (timeout, check receipts): ' + ' '.join(cmd)
         if r.returncode != 0:
+            state['mission_unknown'] = f'exit {r.returncode}: ' + ' '.join(cmd)
+            save_state(state)
             return f'stopped: {" ".join(cmd)} -> exit {r.returncode}: {r.stderr[-300:]}'
     return 'ran ' + ' && '.join(' '.join(cmd) for cmd in mission)
 
