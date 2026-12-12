@@ -150,25 +150,17 @@ def rk4(f, y, dt=DT):
     return [a + dt / 6.0 * (b + 2 * c + 2 * d + e) for a, b, c, d, e in zip(y, k1, k2, k3, k4)]
 
 
-def _vm_namespace():
-    ns = {"math": math, "clamp": clamp, "fabs": math.fabs, "isnan": math.isnan, "isinf": math.isinf}
-    for k in ("sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "hypot", "exp", "log",
-              "log10", "floor", "ceil", "radians", "degrees"):
-        ns[k] = getattr(math, k)
-    return ns
-
-
 def load_controller(src_or_path, entry="step"):
-    """Callable/source/path -> step(telem, mem). Plain exec with VM builtins
-    (sr.vmcheck has only check(); its grammar check is run by tests, not here)."""
+    """Callable/source/path -> entry fn. Source goes through the same vmcheck/vm_lint gate and sandbox as
+    sim.ascent.load_step (loading is not physics, so sharing it does not correlate the sims' physics bugs)."""
     if callable(src_or_path):
         return src_or_path
     src = src_or_path
     if "\n" not in src and os.path.exists(src):
-        src = open(src).read()
-    ns = _vm_namespace()
-    exec(compile(src, "<controller>", "exec"), ns)
-    return ns[entry]
+        with open(src) as f:
+            src = f.read()
+    from spacerace.sim.ascent import load_step
+    return load_step(src, entry)
 
 
 def interp_touchdown(prev, cur, key_alt="alt_m"):

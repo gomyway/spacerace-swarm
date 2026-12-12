@@ -24,7 +24,7 @@ WOOMERA = {"id": "earth_woomera", "lat_deg": -30.955, "elevation_m": 167.0,
 
 
 def load_blueprint(path=None):
-    """design_parametric_vehicle-shaped dict from the server's bp_starter_lifter_mk1 dump (docs/starter_lifter.json).
+    """design_parametric_vehicle-shaped dict from the server's bp_starter_lifter_mk1 dump (fixtures/starter_lifter.json).
     GUESS: blueprint dry_mass_t minus stage dries minus fairing (~4.21 t: frame/avionics) rides to orbit on the last stage."""
     import json
     import os
@@ -87,19 +87,25 @@ def wind(h_asl, live_ms, wind_disp):
     return wind_disp * JET[2] * math.exp(-0.5 * z * z)
 
 
-VM_BUILTINS = {
-    "abs": abs, "fabs": math.fabs, "sqrt": math.sqrt, "sin": math.sin, "cos": math.cos, "tan": math.tan,
-    "asin": math.asin, "acos": math.acos, "atan": math.atan, "atan2": math.atan2, "hypot": math.hypot,
-    "exp": math.exp, "log": math.log, "log10": math.log10, "pow": pow, "floor": math.floor, "ceil": math.ceil,
-    "round": round, "radians": math.radians, "degrees": math.degrees, "clamp": clamp, "min": min, "max": max,
-    "sum": sum, "len": len, "int": int, "float": float, "bool": bool, "isnan": math.isnan, "isinf": math.isinf,
-    "range": range, "math": math,
-}
+def _vm_import(name, *args, **kwargs):
+    if name != "math":
+        raise ImportError("import %s is not allowed" % name)
+    return math
 
 
 def load_step(source, entry="step"):
-    """Exec VM-subset source in CPython with the VM's bare builtins injected."""
-    ns = dict(VM_BUILTINS)
+    """Gate VM source the way the uploader does, then exec it sandboxed and return its entry fn.
+    Gate: vmcheck grammar for `entry`, plus vm_lint for flight `step` programs. Sandbox: only the VM builtins
+    and a math-only __import__ (a bare exec would hand the program CPython's real builtins).
+    Raises ValueError when the program does not pass."""
+    from spacerace.vmcheck import BUILTINS, check
+    problems = list(check(source, entry))
+    if entry == "step":
+        from spacerace.vm_lint import lint
+        problems += lint(source)
+    if problems:
+        raise ValueError("flight program does not lint: " + "; ".join(problems))
+    ns = {"__builtins__": dict(BUILTINS, __import__=_vm_import)}
     exec(compile(source, "<flight_software>", "exec"), ns)
     return ns[entry]
 

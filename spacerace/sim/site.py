@@ -4,7 +4,7 @@ docs/flight-vm.md §3). 8 substeps/tick, Stefan-Boltzmann bus, battery, solar, s
 run_site(source, scenario="nominal", ticks=400, seed=None, assembly=None) -> dict
   {"success", "reason", "trace": [...per tick...], "final": {...}, "stats": {...}}
 
-Scenarios: nominal | lunar_night | cme_storm | high_heat | kessler_debris | orbital_conjunction.
+Scenarios: nominal | lunar_night | cme_storm | high_heat | kessler_debris | orbital_conjunction | coolant_leak.
 Hazard semantics below are our guess at the server's, tuned to be at least as harsh.
 """
 import math
@@ -15,7 +15,11 @@ from spacerace import vmcheck
 TICK_H = 8.64
 SUB = 8
 DT_H = TICK_H / SUB
-SCENARIOS = ("nominal", "lunar_night", "cme_storm", "high_heat", "kessler_debris", "orbital_conjunction")
+SCENARIOS = ("nominal", "lunar_night", "cme_storm", "high_heat", "kessler_debris", "orbital_conjunction",
+             "coolant_leak")
+# coolant_loop command values (flight-vm.md section 3): 0|1|2|3 or stowed|loop_a|loop_b|dual
+LOOPS = {0: "stowed", 1: "loop_a", 2: "loop_b", 3: "dual"}
+LOOP_NOM_KPA, LEAK_KPA_TICK = 250.0, 15.6  # leak rate from the live Loop-A alert on lifter-2; nominal is a guess
 
 # Default assembly: 1 compute cluster, 3x120 kW ROSA, 2x850 kWh Li-S, 2x180 kW radiator (catalog.json).
 DEFAULT_ASSEMBLY = {
@@ -44,7 +48,7 @@ def _schedule(scenario, ticks, rng):
         while t < ticks:
             storms.add(t)
             t += rng.randint(35, 80)
-    elif rng.random() < 0.5:
+    elif rng.random() < 0.5 and ticks >= 60:  # short runs (< 60 ticks) get no random storm
         storms.add(rng.randint(50, ticks - 10))
     every = 25 if scenario == "orbital_conjunction" else 120
     t = rng.randint(10, every)
@@ -74,6 +78,8 @@ def run_site(source, scenario="nominal", ticks=400, seed=None, assembly=None):
     rng = random.Random(seed if seed != None else 42)
     env, storms, conj = _schedule(scenario, ticks, rng)
     debris = scenario == "kessler_debris"
+    leak_at = rng.randint(5, max(5, ticks // 3)) if scenario == "coolant_leak" else ticks
+    pa = pb = LOOP_NOM_KPA
 
     T = 290.0
     batt = a["battery_kwh"] * 0.8
@@ -94,6 +100,7 @@ def run_site(source, scenario="nominal", ticks=400, seed=None, assembly=None):
 
     for k in range(ticks):
         e = env[k]
+        loop = LOOPS.get(latched.get("coolant_loop", "dual"), latched.get("coolant_loop", "dual"))
         # --- scripted hazards (start of tick) ---
         if k + 6 in storms:
             cme_eta = 6
@@ -119,7 +126,7 @@ def run_site(source, scenario="nominal", ticks=400, seed=None, assembly=None):
             "heat_reject_kw": a["rad_cap_kw"], "battery_kwh": batt, "battery_cap_kwh": a["battery_kwh"],
             "battery_pct": 100.0 * batt / a["battery_kwh"], "last_power_ratio": last["pr"],
             "last_thermal_ratio": last["tr"], "heater_kw_cmd": latched.get("heater_kw", 0.0),
-            "coolant_loop_cmd": "dual", "edac_seu_count": seu, "sel_latched": sel, "health": health,
+            "coolant_loop_cmd": loop, "loop_a_kpa": round(pa, 1), "loop_b_kpa": round(pb, 1), "edac_seu_count": seu, "sel_latched": sel, "health": health,
             "flare_active": flare_left > 0, "cme_eta_ticks": cme_eta, "in_conjunction": in_conj,
             "has_active_fault": fault, "anomaly_code": anomaly, "orbital_debris_t": debris_t,
             "collision_risk_pct": risk if in_conj else base_risk, "repair_parts_needed_t": 0.0,
@@ -150,6 +157,13 @@ def run_site(source, scenario="nominal", ticks=400, seed=None, assembly=None):
         scrub = bool(cmd.get("edac_scrub", False))
         evade = bool(cmd.get("evade_conjunction", False))
         crashed = sel or not vm_ok or (power_cycle and duty == 0.0)
+        loop = LOOPS.get(act.get("coolant_loop", "dual"), act.get("coolant_loop", "dual"))
+        use_a, use_b = loop in ("loop_a", "dual"), loop in ("loop_b", "dual")
+        if k >= leak_at and use_a:  # a pumped leaking loop keeps losing coolant; an isolated one holds
+            pa = max(0.0, pa - LEAK_KPA_TICK)
+        # ponytail: cooling split is a guess (one loop carries 75% of radiator capacity), calibrate vs a stand run
+        ea, eb = min(1.0, pa / 180.0) * use_a, min(1.0, pb / 180.0) * use_b
+        rad_cap = a["rad_cap_kw"] * min(1.0, 0.75 * (ea + eb))
 
         extra_kwh = 0.0
         if scrub:
@@ -183,7 +197,7 @@ def run_site(source, scenario="nominal", ticks=400, seed=None, assembly=None):
             q_in = (a["base_heat_kw"] + ratio * (duty * a["compute_heat_kw"] + heater + repair_kw)
                     + a["solar_abs_kw"] * e["sun"] * e["flux"])
             louver = min(1.0, max(0.045, (T - 268.0) / 18.0))
-            q_rad = a["rad_cap_kw"] * louver * (T ** 4 - e["sink"] ** 4) / 9.190e9
+            q_rad = rad_cap * louver * (T ** 4 - e["sink"] ** 4) / 9.190e9
             q_mli = (0.011 + 0.00075 * a["m_proxy_t"]) * (T - e["env"])
             T += (q_in - q_rad - q_mli) * DT_H / a["heat_cap_kwh_per_k"]
             tmin, tmax = min(tmin, T), max(tmax, T)
@@ -213,6 +227,9 @@ def run_site(source, scenario="nominal", ticks=400, seed=None, assembly=None):
         if flare:
             health -= 0.03 * max(0.0, duty - 0.25)
             flare_left -= 1
+        if (use_a and pa < 100.0) or (use_b and pb < 100.0):  # pump running dry on a drained loop
+            health -= 0.06  # ponytail: guess; server only says "isolate onto Loop-B", outruns auto_repair
+            fault, anomaly = True, "COOLANT_LEAK"
         hit_p = (0.15 if debris else 0.005)
         if rng.random() < hit_p:
             health -= rng.uniform(0.03, 0.12)
@@ -236,7 +253,8 @@ def run_site(source, scenario="nominal", ticks=400, seed=None, assembly=None):
         trace.append({"tick": k, "T": round(T, 2), "batt_pct": round(100 * batt / a["battery_kwh"], 2),
                       "duty": duty, "delivered": round(delivered, 4), "pflops": round(pf, 3),
                       "heater_kw": heater, "health": round(health, 4), "sel": sel, "seu": seu,
-                      "flare": flare, "evade": evade, "vm_ok": vm_ok})
+                      "flare": flare, "evade": evade, "vm_ok": vm_ok,
+                      "loop": loop, "loop_a_kpa": round(pa, 1)})
         if health <= 0.05:
             reason = f"wreck at tick {k} ({anomaly or 'health'})"
             break
