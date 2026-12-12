@@ -3,8 +3,8 @@
 > **HOLD — do not spend (Leo, 2026-12-12).** `leo_return` became a Kessler debris field (46 t of debris,
 > 100% collision risk): wrecks shatter and grind down everything at the node. compute-sat-1 and tender-1 were
 > destroyed there; the spent lifters were scrapped before they could shatter. `fly.py build/launch/deploy` refuse to
-> run until Leo lifts the hold. Any new asset must go to a cleaner orbit (`leo_freeflyer`: 4.8 t debris, 21% risk;
-> Woomera reaches it with a 2.5 deg plane change), and must never be left to decay below 5% health (a wreck becomes
+> run until Leo lifts the hold. Every LEO node (`leo_return`, `leo_freeflyer`, `leo_equatorial`, `sso_polar`) is now at 100% risk;
+> clean orbits are `meo_ring`, `geo_ring`, EML-2/EML-4 (need a bigger vehicle than the starter lifter). Any new asset must never be left to decay below 5% health (a wreck becomes
 > debris). Check node risk first: `GET /v1/catalog` -> `nodes[].collision_risk_pct`, `orbital_debris_t`.
 > Every launch must pass `python3 scripts/preflight.py` (fly.py runs it). Full story: **docs/LESSONS.md**.
 
