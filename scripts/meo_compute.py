@@ -4,7 +4,10 @@ Why: every kit the starter lifter can carry is too heavy to drag to MEO on the 9
 (bp-38289: frame_orbital + compute_cluster + 2 solar_array + radiator + thruster, 9.5 t) rides to leo_return, takes
 the lifter's leftover hydrolox into its own tanks and climbs to meo_ring itself.
 
-DRY RUN BY DEFAULT: prints each batch and sends nothing.
+NO-GO AS WRITTEN (see PR #7): the plane change is 52.6 deg, not 3.4, so the fuel is 9-12 t short. --execute is
+disabled. Kept as a record of the sequence only.
+
+DRY RUN ONLY: prints each batch and sends nothing.
 
     python3 scripts/meo_compute.py plan                      # numbers + every batch, $0
     python3 scripts/meo_compute.py build    --execute --ok "Leo, issue #5 comment <url>"
@@ -106,6 +109,11 @@ def main():
     if a.phase == 'plan' or not a.execute:
         print('\nDRY RUN: nothing sent.')
         return
+    sys.exit('NO-GO (Alan, PR #7, 2026-12-12): --execute is disabled. leo_return and meo_ring differ by 52.6 deg '
+             '(RAAN 112 vs 45), so the real climb is about 5.0-5.3 km/s; this satellite carries about 3.6-4.0 km/s '
+             'and would be stranded at leo_return. hohmann() below ignores RAAN and is wrong for this pair. '
+             'Do not re-enable without a Lambert scan over the catalog elements, enough fuel aboard, a HOLD check, '
+             'preflight on BOTH orbits for every paid phase, and handling of the POST reply (deduplicated).')
     if not a.ok:
         sys.exit('refusing: --execute needs --ok "<who approved on issue #5, comment link>"')
     import fly
