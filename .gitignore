@@ -1,0 +1,4 @@
+__pycache__/
+data/
+docs/telemetry_compact.json
+docs/tel_hdr.txt
