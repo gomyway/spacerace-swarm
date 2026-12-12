@@ -59,7 +59,7 @@ def plan(a):
         {'kind': 'refuel_assembly', 'assembly_id': a.lifter,
          'lox_tonnes': FUEL['lox'], 'lch4_tonnes': FUEL['lch4'], 'lh2_tonnes': FUEL['lh2']},
         {'kind': 'bind_flight_software', 'assembly_id': a.lifter, 'phase': 'ascent', 'program_id': ASCENT},
-        {'kind': 'bind_site_autonomy', 'assembly_id': a.lifter, 'program_id': a.site}]))
+        {'kind': 'bind_site_autonomy', 'assembly_id': a.lifter, 'program_id': getattr(a, 'site_id', None) or a.site}]))
     steps.append(('launch', [
         {'kind': 'launch_transit', 'assembly_id': a.lifter, 'destination_node': a.dest, 'launch_azimuth_deg': AZIMUTH,
          'kits': [a.kit], 'cargo': dict(CARGO), 'weather_override': False}]))
@@ -170,6 +170,7 @@ def main(argv=None, link=None):
     p.add_argument('--kit', default='kit-38659', help='tender-kit-2 (bp-37900)')
     p.add_argument('--dest', default='leo_return')
     p.add_argument('--site', default='compute_site_v2')
+    p.add_argument('--site-id', default='edge-41631', help='the edge-* id upload_site_autonomy returned for --site (edge-41631 = compute_site_v2 at c9b9953, uploaded tick 4120): the server binds by id, not by name')
     p.add_argument('--mission', default='tender-2', help='names the idempotency keys and the resume record')
     a = p.parse_args(argv)
     import spacerace
@@ -195,6 +196,8 @@ def main(argv=None, link=None):
         sys.exit('--execute needs --ok: post the preflight PASS on issue #5 and get Leo\'s OK first')
     if spacerace.HOLD:
         sys.exit('HOLD (Leo, issue #5): no spending and no launches. Nothing sent. Only Leo lifts spacerace.HOLD.')
+    if not (a.site_id or '').startswith('edge-'):
+        sys.exit('--execute needs --site-id edge-*: upload_site_autonomy the --site program ($0) and pass the id it returns. Nothing sent.')
     path = STATE if a.mission == 'tender-2' else os.path.join(os.path.dirname(STATE), f'{a.mission}.json')
     state = json.load(open(path)) if os.path.exists(path) else {'done': [], 'tries': {}}
 
