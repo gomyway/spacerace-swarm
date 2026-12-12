@@ -1,0 +1,33 @@
+name: macos
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  oracle:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install runtime deps
+        run: python -m pip install -r requirements.txt
+      - name: Track oracles (a track not merged yet is reported, not failed)
+        run: |
+          status=0
+          for t in infra gnc agents economy; do
+            if python check.py --track "$t"; then :; else
+              case "$t" in
+                infra) f=spacerace/ingest.py;; gnc) f=spacerace/twin.py;; agents) f=spacerace/missions.py;; economy) f=spacerace/economy.py;;
+              esac
+              if [ -f "$f" ]; then status=1; else echo "track $t not merged yet"; fi
+            fi
+          done
+          exit $status
+      - name: Import every module (catches Linux-only code)
+        run: python -c "import pkgutil, importlib, spacerace; [importlib.import_module('spacerace.' + m.name) for m in pkgutil.iter_modules(spacerace.__path__)]; print('imports ok')"
