@@ -92,8 +92,8 @@ def evaluate(snap):
         r, d = n.get('collision_risk_pct', 100.0), n.get('orbital_debris_t', 1e9)
         life = min(left, (1.0 - REPACK_AT) / wear(r))
         flux = LEO_SUNLIT_MEAN if nid in LEO_CYCLE_NODES else n.get('solar_flux', LEO_SUNLIT_MEAN)
-        mwh = 2 * BEAM_KW / 1000.0 * SIM_H_PER_TICK * BEAM_COUPLING.get(nid, BEAM_COUPLING_LEO) * flux
-        for kind, per_tick in (('compute', comp), ('beam x2', price_after(beam_sec, mwh) * mwh)):
+        mwh = BEAM_KW / 1000.0 * SIM_H_PER_TICK * BEAM_COUPLING.get(nid, BEAM_COUPLING_LEO) * flux
+        for kind, per_tick in (('compute', comp), ('beam', price_after(beam_sec, mwh) * mwh)):
             for basis, cost in LAUNCH_COST.items():
                 ev = per_tick * life * math.exp(-SPIKE_RATE * life) - cost
                 out.append(dict(name=f'launch {kind} sat to {nid} ({basis} cost)', cost_usd=cost, ev_usd=round(ev),
@@ -129,11 +129,17 @@ REPAIR_PARTS_FRAC = 0.10      # est.: repair restores health for ~10 % of the va
 LIFTER_FUEL = 284_000         # a new starter lifter + fuel (docs/STRATEGY.md)
 STANDS = 3_000                # four paid autonomy stand runs per new site program
 BEAM_DUTY = 0.963             # scripts/beam_design.py: 2.86 MWh/tick at the real 4 lit / 2 dark cycle vs 2.97 ideal
+# Beam = the buildable one-transmitter station, blueprint bp-44947 (frame_orbital + solar_power_transmitter + radiator,
+# ~7.8 t). Book = catalog import_cost x BUILD_MULT; appraise() adds APPRAISE (x1.1). ~1.43 MWh/tick in LEO.
+# Not buildable: the two-transmitter kit (server refused, vacuum_only): 2.86 MWh/tick, $184,730 kit. Kept as a note only.
+BUILD_MULT = 0.91             # earth_woomera manufacturing_cost_mult (scripts/beam_design.py)
+BEAM_MODULES = {'frame_orbital': 34_000, 'solar_power_transmitter': 68_000, 'radiator': 9_000}  # catalog import_cost
+BEAM_KIT = sum(BEAM_MODULES.values()) * BUILD_MULT                                         # $101,010
 # One row per macro sector (the four resources). flow = sells every active tick; lump = one cargo returned to Earth.
 RESOURCES = {
     'orbital_compute': dict(kind='flow', kit=168_400, units=COMPUTE_PFLOPS * PASS_FRAC),
-    'beamed_energy': dict(kind='flow', kit=184_730,
-                          units=2 * BEAM_KW / 1000.0 * SIM_H_PER_TICK * BEAM_COUPLING_LEO * LEO_SUNLIT_MEAN * BEAM_DUTY),
+    'beamed_energy': dict(kind='flow', kit=BEAM_KIT,
+                          units=BEAM_KW / 1000.0 * SIM_H_PER_TICK * BEAM_COUPLING_LEO * LEO_SUNLIT_MEAN * BEAM_DUTY),
     # docs/ZEROG.md: factory kit + capsule kit + a second lifter, 3.6 t biopharma home in one reentry, inputs ~$130k.
     # Sold on the sector curve at biopharma's $241.8k/t; P(reentry ok) is a prior until two reentry stands pass.
     'zero_g_manufacturing': dict(kind='lump', kit=100_000, extra_cash=61_000 + LIFTER_FUEL + 130_000 + 4_000,
@@ -156,8 +162,15 @@ CHUNK = 10                    # appraise() steps this many ticks at once; tests 
 class History:
     """Per-poll memory of free reads: node windows, impacts, macro supply, competitor assets. Learned rates feed appraise()."""
 
-    def __init__(self, keep=400):
-        self.keep, self.rows, self.impacts = keep, [], set()
+    def __init__(self, keep=400, learned=None):
+        # learned: optional learn.params() output; its kill_rate[node]['mean'] and a fitted wear replace the priors.
+        self.keep, self.rows, self.impacts, self.learned = keep, [], set(), learned
+
+    def wear(self, risk_pct):
+        w = (self.learned or {}).get('wear')
+        if not w or len(w) < 3 or w[2] < 10:   # learn.WEAR_MIN_N: under it learn returns its fallback (= our prior)
+            return wear(risk_pct)
+        return max(0.0, w[0] + w[1] * min(max(risk_pct, 0.0), 100.0))
 
     def add(self, snap):
         nodes = snap['nodes']
@@ -182,6 +195,9 @@ class History:
 
     def hit_rate(self, node):
         """Chance per active tick that an impact destroys our craft: P_KILL prior, updated by impacts seen at the node."""
+        k = ((self.learned or {}).get('kill_rate') or {}).get(node)
+        if isinstance(k, dict) and isinstance(k.get('mean'), (int, float)):
+            return k['mean']
         # The catalog's impact list reaches back before our first poll: count time from the oldest impact we saw.
         first = min([self.rows[0]['tick']] + [t for _, _, t in self.impacts if t is not None]) if self.rows else 0
         n = sum(1 for _, nid, _ in self.impacts if nid == node)
@@ -231,7 +247,7 @@ def _inputs(snap, hist, resource, node, tender, stress=False):
     allowed = 0.0 if ceiling is None else min(WINDOW_RISK, ceiling)
     a = hist.active_frac(node, prior=0.5 if allowed >= WINDOW_RISK else 0.5 * allowed / WINDOW_RISK, max_risk=allowed)
     lam = hist.hit_rate(node)
-    w = wear(min(n.get('collision_risk_pct', 100.0), allowed))  # deployed only while risk <= allowed
+    w = hist.wear(min(n.get('collision_risk_pct', 100.0), allowed))  # deployed only while risk <= allowed
     grow = max(0.0, hist.slope('supply', resource))
     if stress:
         sec = dict(sec, tick_world_supply=sec['tick_world_supply'] * STRESS['supply_step'])
@@ -285,7 +301,10 @@ def max_risk(snap, hist, resource, node, tender=False):
     book = r['kit'] * APPRAISE
     margin = r['units'] * price_after(snap['macro'][resource], r['units']) / book - hist.hit_rate(node)
     f = REPAIR_PARTS_FRAC if tender else 1.0
-    risk = 100.0 * (margin / f - WEAR_CLEAN) / (WEAR_FULL - WEAR_CLEAN)
+    clean, span = hist.wear(0.0), hist.wear(100.0) - hist.wear(0.0)
+    if span <= 0:   # a learned fit with no risk slope: all or nothing
+        return 100.0 if margin / f >= clean else None
+    risk = 100.0 * (margin / f - clean) / span
     return None if risk < 0 else round(min(100.0, risk), 1)
 
 

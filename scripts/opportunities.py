@@ -1,10 +1,15 @@
 """Opportunity scout: pure function over free reads. It only PROPOSES; nothing here acts, posts or fetches.
 
     from opportunities import opportunities      # with scripts/ on sys.path, like autopilot.py
-    opportunities(snap, orderbook, rfps, ticks_left=None) -> [{kind, title, why, action: 'propose'}]
+    opportunities(snap, orderbook, rfps, ticks_left=None) -> [{kind, title, why, action: 'propose', ...structured}]
 
-snap: {'tick', 'catalog'?: {...}, 'listings'?: [...] or {'listings': [...]}, 'nodes'?: {...}}. Any input may be None or
-malformed: this never raises.
+snap: {'tick', 'catalog'?: {...}, 'listings'?: [...] or {'listings': [...]}, 'contracts'?: [...], 'nodes'?: {...},
+       'macro'?: sectors, 'lifter'?: {label, node_id, capacity_t}}. Any input may be None or malformed: never raises.
+Structured fields for executor.execute:
+    rfp:       rfp_id, payout_cap_usd, deadline_tick, service, node (+ raw 'rfp')
+    rideshare: id (listing-* or p2p-*), tonnes, usd_per_t, lifter (+ raw 'proposal' for a contract)
+    zero_g:    inputs [{commodity, tonnes, usd_per_t, order_id, node_id, price, quantity}]
+    fleet:     kit 'beam1', site 'beam_site_v1b', tag_prefix 'ap', node, beam_usd_mwh, est_edge_usd
 """
 import os
 import sys
@@ -21,6 +26,8 @@ COMMS_KINDS = ('comms_coverage', 'relay_coverage')
 MINING_COST = 1_280_000        # Pramod's mining plan (spacerace/mining.py): miner + delivery launches + a way home
 MINING_BLOCKERS = 'NO-GO: no lunar lander / powered-descent program, no way home (export settles only on return), ~$1.28M'
 _ZG = pw.RESOURCES['zero_g_manufacturing']
+BEAM_BREAKEVEN = 200.0        # $/MWh: one-transmitter unit + tender break-even
+BEAM1_MWH = 1.43              # MWh/tick per one-transmitter unit in LEO (bp-44947)
 ZEROG_CASH = _ZG['kit'] + pw.STANDS + pw.LIFTER_FUEL + _ZG['extra_cash']   # same stack as profit_watch.appraise()
 
 
@@ -80,7 +87,13 @@ def _opportunities(snap, orderbook, rfps, ticks_left):
                         why=(f"cost ~${ZEROG_CASH:,.0f} (kit ${_ZG['kit']:,} + stands ${pw.STANDS:,} + 2 lifters/fuel "
                              f"+ inputs ~$130k + capsule), {_ZG['tonnes']} t biopharma home at ~${_ZG['price_usd']:,}/t, "
                              f"p_ok {_ZG['p_ok']}; {left:.0f} ticks left. Blockers: capsule leg unbuilt, "
-                             f"two reentry stands needed"), action='propose'))
+                             f"two reentry stands needed"), action='propose',
+                        inputs=[dict(commodity=o.get('commodity'), tonnes=_num(o.get('quantity') or o.get('remaining_quantity')),
+                                     usd_per_t=_num(o.get('limit_price') or o.get('price')),
+                                     order_id=o.get('order_id') or o.get('id'), node_id=o.get('node_id'),
+                                     price=_num(o.get('limit_price') or o.get('price')),
+                                     quantity=_num(o.get('quantity') or o.get('remaining_quantity')))
+                                for o in orders if o.get('commodity') in ZERO_G_INPUTS]))
 
     # Mining: rare-metal delivery RFPs, ore on sale, or a surveyed deposit. Always carries Pramod's NO-GO.
     for r in _items(rfps, 'rfps'):
@@ -96,7 +109,8 @@ def _opportunities(snap, orderbook, rfps, ticks_left):
             req = (f"min_kw {r.get('min_kw')}" if kind in POWER_KINDS else f"min_bandwidth {r.get('min_bandwidth')}")
             out.append(dict(kind='rfp', title=f"bid RFP {r.get('id')}: {kind} at {node}",
                             why=f"payout ${pay:,.0f}, {req}, sustain_ticks {r.get('sustain_ticks')}, "
-                                f"bids close tick {dl:.0f} (bid escrows a 10% bond)", action='propose'))
+                                f"bids close tick {dl:.0f} (bid escrows a 10% bond)", action='propose',
+                            rfp_id=r.get('id'), payout_cap_usd=pay, deadline_tick=dl, service=kind, node=node, rfp=r))
     ore = sorted({str(o.get('commodity')) for o in orders if o.get('commodity') == 'rare_earths'})
     if ore:
         out.append(dict(kind='mining', title='mining: rare_earths sell orders on the book',
@@ -113,8 +127,47 @@ def _opportunities(snap, orderbook, rfps, ticks_left):
             out.append(dict(kind='rideshare', title=f"sell rideshare on our lifter: listing {lst.get('id') or lst.get('listing_id')}",
                             why=f"seeking launch at {lst.get('node_id') or lst.get('destination_node') or '?'}"
                                 f" (capacity {lst.get('capacity')}, price {lst.get('unit_price')}); "
-                                f"publish_service_listing launch_rideshare is $0", action='propose'))
+                                f"publish_service_listing launch_rideshare is $0", action='propose',
+                            id=f"listing-{lst.get('id') or lst.get('listing_id')}", tonnes=_num(lst.get('capacity')),
+                            usd_per_t=_num(lst.get('unit_price')), lifter=snap.get('lifter')))
+    for c in _items(snap.get('contracts'), 'contracts'):
+        terms = c.get('terms') if isinstance(c.get('terms'), dict) else {}
+        text = ' '.join(str(c.get(k) or terms.get(k) or '') for k in ('service_kind', 'kind', 'description')).lower()
+        q, pay = _num(terms.get('quantity')), _num(c.get('payment'))
+        if str(c.get('status') or '').lower() == 'proposed' and ('launch' in text or 'rideshare' in text) \
+                and c.get('contract_id') and q and q > 0 and pay is not None and c.get('proposer_id') != pw.US:
+            out.append(dict(kind='rideshare', title=f"accept rideshare contract {c['contract_id']}: {q:g} t",
+                            why=f"${pay:,.0f} for {q:g} t (${pay / q:,.0f}/t), escrowed={bool(c.get('escrowed'))}",
+                            action='propose', id=f"p2p-{c['contract_id']}", tonnes=q, usd_per_t=pay / q,
+                            lifter=snap.get('lifter'), proposal=c))
+
+    # Fleet: one-transmitter beam unit (bp-44947) pays when the beam price beats the tender break-even in an open window.
+    out += _fleet(snap, left)
     return out
+
+
+def _fleet(snap, left):
+    cat = snap.get('catalog') if isinstance(snap.get('catalog'), dict) else {}
+    macro = snap.get('macro') or ((cat.get('macro_economy') or {}).get('sectors') if isinstance(cat.get('macro_economy'), dict) else None)
+    sec = macro.get('beamed_energy') if isinstance(macro, dict) else None
+    price = _num((sec or {}).get('clearing_price_usd')) if isinstance(sec, dict) else None
+    if price is None or price <= BEAM_BREAKEVEN:
+        return []
+    nodes = snap.get('nodes')
+    nodes = {n.get('id'): n for n in nodes if isinstance(n, dict)} if isinstance(nodes, list) else nodes
+    if not isinstance(nodes, dict):
+        return []
+    # ponytail: first open LEO node wins; rank by risk/coupling if more than one ever opens at once
+    node = next((n for n in pw.LEO_CYCLE_NODES if isinstance(nodes.get(n), dict)
+                 and (nodes[n].get('launch_window_open') or nodes[n].get('window_open'))), None)
+    if node is None:
+        return []
+    edge = round((price - BEAM_BREAKEVEN) * BEAM1_MWH * left)
+    return [dict(kind='fleet', title=f"fleet: one-transmitter beam unit to {node}",
+                 why=f"beam ${price:,.0f}/MWh > break-even ${BEAM_BREAKEVEN:,.0f} with tender; ~{BEAM1_MWH} MWh/tick x "
+                     f"{left:.0f} ticks -> edge ~${edge:,.0f}. bp-44947 never built: first build_assembly goes alone",
+                 action='propose', kit='beam1', site='beam_site_v1b', tag_prefix='ap', node=node,
+                 beam_usd_mwh=price, est_edge_usd=edge)]
 
 
 def opportunities(snap, orderbook, rfps, ticks_left=None):

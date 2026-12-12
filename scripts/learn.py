@@ -7,14 +7,15 @@ Malformed entries are skipped; nothing here raises on bad input.
 """
 import math
 
-PRIOR_KILL, PRIOR_TICKS = 0.002, 200.0   # Gamma prior: mean 0.002/tick worth 200 exposed ticks
+PRIOR_KILL, PRIOR_TICKS = 0.002, 50.0    # Gamma prior: mean 0.002/tick worth 50 exposed ticks (200 biased ~30 % low)
 HIT_SHARE = 0.2                          # share of a node's impacts that would land on our craft (profit_watch)
-HALF_LIFE = 300.0                        # ticks
+HALF_LIFE = 600.0                        # ticks
 STEP_JUMP = 0.25                         # supply step: > 25 % change between consecutive polls
 ELASTICITY = 0.65                        # P = P_base / (1 + 0.65 Q / Qcap)
 WEAR_FALLBACK = (0.002, 0.000155)        # profit_watch WEAR_CLEAN and (WEAR_FULL - WEAR_CLEAN) / 100
 WEAR_MIN_N, WEAR_MAX_GAP = 10, 5         # samples for a fit; a health pair further apart than this is a gap
 HORIZONS = (0, 50, 100, 200, 300)        # price_path ticks ahead
+REPAIR_PARTS_FRAC = 0.10                 # profit_watch: a tender repairs health for ~10 % of the value restored
 
 
 def _num(x):
@@ -159,7 +160,26 @@ def params(history, health=None, node=None, risk=None):
     kr = {k: kill_rate(snaps, k) for k in nodes}
     pp = {k: v for k in sectors for v in [supply_trend(snaps, k)] if v}
     w = wear_fit(health, risk)
-    out = {'kill_rate': kr, 'price_path': pp, 'wear': w}
+    last_risk = {k: v for k in nodes for v in [next((r for s in reversed(snaps) for r in
+                 [_num(_dict(_dict(s.get('nodes')).get(k)).get('collision_risk_pct'))] if r is not None), None)]
+                 if v is not None}
+    out = {'kill_rate': kr, 'price_path': pp, 'wear': w, 'risk': last_risk}
     out['est.'] = (not snaps or w[2] < WEAR_MIN_N or any(v['est.'] for v in kr.values()) or
                    any(v['est.'] for v in pp.values()))
     return out
+
+
+def beam_floor(params, node, units=1.43, book=111_000, tender=True, risk_pct=None):
+    """Break-even beam price ($/MWh) at `node`: book x (wear x (0.1 with a tender, else 1) + kill rate) / units.
+    Wear is the learned fit at risk_pct (default: the node's last polled risk, else 100 %); kill rate the learned mean
+    (prior when the node was never seen)."""
+    p = _dict(params)
+    clean, per = (tuple(p.get('wear') or WEAR_FALLBACK) + WEAR_FALLBACK)[:2]
+    risk = _num(risk_pct)
+    if risk is None:
+        risk = _num(_dict(p.get('risk')).get(node))
+    risk = 100.0 if risk is None else min(max(risk, 0.0), 100.0)
+    kill = _num(_dict(_dict(p.get('kill_rate')).get(node)).get('mean'))
+    kill = PRIOR_KILL if kill is None else kill
+    wear = max(0.0, clean + per * risk) * (REPAIR_PARTS_FRAC if tender else 1.0)
+    return book * (wear + kill) / units

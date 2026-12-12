@@ -61,7 +61,8 @@ ACCEPT = {'kind': 'rideshare', 'lifter': LIFTER,
 ZG = {'kind': 'zero_g', 'capsule_ready': True, 'inputs': [
     {'node_id': 'earth_woomera', 'commodity': 'refined_rare', 'price': 40_000, 'quantity': 5},
     {'node_id': 'leo_return', 'commodity': 'water_ice', 'price': 5_000, 'quantity': 3}]}
-FLEET = {'kind': 'fleet', 'node': 'leo_return'}
+FLEET = {'kind': 'fleet', 'node': 'leo_return', 'kit': 'beam1', 'site': 'beam_site_v1b', 'site_id': 'edge-42686',
+         'tag_prefix': 'ap', 'build_receipt': True}   # blueprint already built: build + launch in one pass
 
 
 class ExecutorTest(unittest.TestCase):
@@ -129,9 +130,9 @@ class ExecutorTest(unittest.TestCase):
         self.assertEqual([x[1:3] for x in f.cmds], [['scripts/preflight.py', '--kit'], ['scripts/fly.py', 'build'], ['scripts/fly.py', 'launch']])
         self.assertIn('ap2', f.cmds[1])
         self.assertEqual(f.cmds[2][-4:], ['--site', 'beam_site_v1b', '--site-id', 'edge-42686'])
-        self.assertEqual(c['state']['spent']['fleet'], ex.LIFTER_FUEL + ex.BEAM_KIT)
-        c['grants'] = {'opportunities': {'fleet': dict(GRANTS['opportunities']['fleet'], max_usd=900_000)}}
-        r = ex.execute(FLEET, dict(c, labels=['beam-kit-ap1']))   # ap3: cumulative $948k > $900k
+        self.assertEqual(c['state']['spent']['fleet'], ex.LIFTER_FUEL + ex.BEAM1_KIT)
+        c['grants'] = {'opportunities': {'fleet': dict(GRANTS['opportunities']['fleet'], max_usd=700_000)}}
+        r = ex.execute(FLEET, dict(c, labels=['beam-kit-ap1']))   # ap3: cumulative $770k > $700k
         self.assertTrue(any('does not cover' in w for w in r['reasons']), r)
         c['grants'] = {'opportunities': {'fleet': dict(GRANTS['opportunities']['fleet'], max_usd=5e6, max_units=2)}}
         r = ex.execute(FLEET, dict(c, labels=['beam-kit-ap1']))
@@ -158,8 +159,8 @@ class ExecutorTest(unittest.TestCase):
             'no grant': (RFP, dict(grants={})),
             'expired': (RFP, dict(tick=9001, grants={'opportunities': {'rfp': {'max_usd': 50_000, 'until_tick': 5000}}})),
             'grant too small': (RFP, dict(grants={'opportunities': {'rfp': {'max_usd': 1_000, 'until_tick': 9000}}})),
-            'cash floor': (FLEET, dict(cash=1.9e6)),
-            'loss > 20% NEV': (FLEET, dict(nev=2.0e6)),
+            'cash floor': (FLEET, dict(cash=1.8e6)),
+            'loss > 20% NEV': (FLEET, dict(nev=1.8e6)),
             'book > 35% NEV': (FLEET, dict(book_at_risk=700_000)),
             'window closed': (FLEET, dict(window_open=lambda n: False)),
             'human on pad': (FLEET, dict(pad_foreign=['lifter-pr3'])),
@@ -242,7 +243,82 @@ class ExecutorTest(unittest.TestCase):
         self.assertEqual(r2['status'], 'done', r2)
         self.assertEqual([x[2] for x in f2.cmds], ['build', 'launch'])
         self.assertIn('ap1', f2.cmds[0])
-        self.assertEqual(c['state']['spent']['fleet'], ex.LIFTER_FUEL + ex.BEAM_KIT)   # counted once
+        self.assertEqual(c['state']['spent']['fleet'], ex.LIFTER_FUEL + ex.BEAM1_KIT)   # counted once
+
+
+    # ---- structured fields from opportunities.py -------------------------------------------------------------------
+    def test_structured_rfp_rideshare_zero_g(self):
+        rfp = {'kind': 'rfp', 'asset_ready': True, 'cost_usd': 100_000, 'rfp_id': 'rfp-7', 'payout_cap_usd': 200_000,
+               'deadline_tick': 5100, 'service': 'power', 'node': 'leo_return'}
+        r, f, _ = self.go(rfp)
+        self.assertEqual(f.posts[0]['actions'], [{'kind': 'submit_rfp_bid', 'rfp_id': 'rfp-7', 'ask_payout': 180_000.0}], r)
+        acc = {'kind': 'rideshare', 'proposal_id': 'p2p-9', 'tonnes': 3.0, 'usd_per_t': 27_000, 'escrowed': True, 'lifter': LIFTER}
+        r, f, _ = self.go(acc)
+        self.assertEqual(f.posts[0]['actions'], [{'kind': 'accept_p2p_contract', 'contract_id': 'p2p-9'}], r)
+        lst = {'kind': 'rideshare', 'listing_id': 'lst-3', 'tonnes': 2.0, 'usd_per_t': 30_000, 'lifter': 'lifter-ap2',
+               'node': 'earth_woomera'}
+        r, f, _ = self.go(lst)
+        a = f.posts[0]['actions'][0]
+        self.assertEqual((a['node_id'], a['unit_price'], a['capacity']), ('earth_woomera', 30_000, 2.0), r)
+        zg = {'kind': 'zero_g', 'capsule_ready': True, 'inputs': [
+            {'commodity': 'refined_rare', 'tonnes': 1, 'usd_per_t': 40_000, 'order_id': 'o1'},
+            {'commodity': 'water_ice', 'tonnes': 3, 'usd_per_t': 5_000, 'order_id': 'o2'}]}
+        r, f, _ = self.go(zg)
+        self.assertEqual([(b['node_id'], b['commodity'], b['quantity'], b['limit_price']) for b in f.posts[0]['actions']],
+                         [('earth', 'refined_rare', 0.75, 40_000), ('earth', 'water_ice', 2.4, 5_000)], r)
+
+    def test_fed_straight_from_opportunities(self):
+        import opportunities as op
+        snap = {'tick': 5000, 'lifter': LIFTER,
+                'listings': [{'id': 'L1', 'seeking': True, 'description': 'need launch rideshare', 'capacity': 2.0,
+                              'unit_price': 30_000, 'provider_id': 'other'}],
+                'contracts': [{'contract_id': 'c9', 'status': 'proposed', 'escrowed': True, 'payment': 90_000,
+                               'proposer_id': 'other', 'terms': {'quantity': 3.0, 'service_kind': 'launch_rideshare'}}]}
+        ride = [o for o in op.opportunities(snap, None, None, 1000) if o['kind'] == 'rideshare']
+        self.assertEqual(len(ride), 2, ride)
+        for o in ride:
+            r, f, _ = self.go(o)
+            self.assertEqual(r['status'], 'done', (o, r))
+        self.assertEqual(f.posts[0]['actions'], [{'kind': 'accept_p2p_contract', 'contract_id': 'c9'}])
+
+    def test_missing_fields_refuse_with_reason(self):
+        cases = [({'kind': 'rfp', 'cost_usd': 1, 'asset_ready': True}, 'rfp_id'),
+                 ({'kind': 'rfp', 'rfp_id': 'x', 'payout_cap_usd': 9e4, 'cost_usd': 1, 'asset_ready': True}, 'deadline_tick'),
+                 ({'kind': 'rideshare', 'proposal_id': 'p'}, 'tonnes'),
+                 ({'kind': 'rideshare', 'proposal_id': 'p', 'tonnes': 1, 'usd_per_t': 3e4, 'escrowed': True}, 'capacity'),
+                 ({'kind': 'rideshare', 'listing_id': 'l'}, 'idle lifter'),
+                 ({'kind': 'zero_g', 'capsule_ready': True, 'inputs': [{'commodity': 'water_ice'}, 'junk']}, 'not for sale'),
+                 (dict(FLEET, kit='beam'), 'not buildable'),
+                 (dict(FLEET, site_id='edge-1'), 'differs')]
+        for opp, word in cases:
+            with self.subTest(word):
+                r, f, _ = self.go(opp)
+                self.assertEqual(r['status'], 'refused', r)
+                self.assertTrue(any(word in w for w in r['reasons']), r)
+                self.assertEqual((f.posts, f.cmds), ([], []))
+        g = {'opportunities': {'fleet': {k: v for k, v in GRANTS['opportunities']['fleet'].items() if k != 'site_id'}}}
+        r, f, _ = self.go(dict(FLEET, site_id=None), grants=g)
+        self.assertTrue(any('edge-' in w for w in r['reasons']), r)
+        r, f, _ = self.go(FLEET, grants=g)   # site_id from the opportunity when the grant has none
+        self.assertEqual(r['status'], 'done', r)
+
+    def test_fleet_first_unit_builds_alone_then_waits_for_receipt(self):
+        first = {k: v for k, v in FLEET.items() if k != 'build_receipt'}
+        r, f, c = self.go(first)
+        self.assertEqual(r['status'], 'waiting', r)
+        self.assertEqual([x[1:3] for x in f.cmds], [['scripts/preflight.py', '--kit'], ['scripts/fly.py', 'build']])
+        self.assertEqual(f.cmds[1], ['python3', 'scripts/fly.py', 'build', '--kit', 'beam1', '--tag', 'ap1', '--dest', 'leo_return'])
+        f2 = Fake()
+        r = ex.execute(dict(first, kit='beam1'), dict(c, run=f2.run))   # another fleet opp resumes ap1, no new build
+        self.assertEqual((r['status'], f2.cmds), ('waiting', []), r)
+        r = ex.execute(first, dict(c, run=f2.run, labels=['beam1-kit-ap1']))   # receipt: kit seen in the asset stream
+        self.assertEqual(r['status'], 'done', r)
+        self.assertEqual([x[2] for x in f2.cmds], ['launch'])
+        self.assertEqual(c['state']['built_kits'], ['beam1'])
+        f3 = Fake()
+        r = ex.execute(first, dict(c, run=f3.run, labels=['beam1-kit-ap1']))   # ap2: built blueprint, one pass
+        self.assertEqual((r['status'], [x[2] for x in f3.cmds]), ('done', ['--kit', 'build', 'launch']), r)
+        self.assertIn('ap2', f3.cmds[1])
 
 
 if __name__ == '__main__':

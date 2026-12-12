@@ -41,7 +41,7 @@ class LearnTest(unittest.TestCase):
         hist = [snap(t, impacts=[i for i in imp if t - 50 <= i['tick'] <= t]) for t in range(0, 3001, 10)]
         k = learn.kill_rate(hist, 'leo')
         self.assertFalse(k['est.'])
-        self.assertTrue(0.012 < k['mean'] < 0.022, k)          # prior weight 200 vs ~430 decayed ticks pulls it down
+        self.assertLess(abs(k['mean'] - 0.02) / 0.02, 0.15, k)  # prior worth 50 ticks vs ~860 decayed: within 15 %
         self.assertGreater(k['p90'], k['mean'])
         self.assertEqual(k['events'], len(imp))                 # repeats across polls counted once
         quiet = learn.kill_rate([snap(t) for t in range(0, 3000, 10)], 'leo')
@@ -109,6 +109,23 @@ class LearnTest(unittest.TestCase):
             learn.kill_rate(h, None)
             learn.supply_trend(h, None)
             learn.wear_fit(h, h)
+
+    def test_beam_floor(self):
+        # prior kill 0.002, fallback wear at 25 % risk: 111k x (0.005875 x 0.1 + 0.002) / 1.43 ~ $201 (the ~$200 fact)
+        p = {'kill_rate': {}, 'wear': (0.002, 0.000155, 0)}
+        self.assertAlmostEqual(learn.beam_floor(p, 'leo', risk_pct=25), 111_000 * 0.0025875 / 1.43, places=6)
+        self.assertAlmostEqual(learn.beam_floor(p, 'leo', risk_pct=25, tender=False), 111_000 * 0.007875 / 1.43, places=6)
+        self.assertGreater(learn.beam_floor(p, 'leo'), learn.beam_floor(p, 'leo', risk_pct=25))   # unknown risk: 100 %
+        # learned kill rate, wear and the node's last polled risk flow through params
+        hist = [snap(t, risk=30.0) for t in range(0, 300)]
+        lp = learn.params(hist)
+        self.assertEqual(lp['risk'], {'leo': 30.0})
+        k, (c, per, _) = lp['kill_rate']['leo']['mean'], lp['wear']
+        self.assertAlmostEqual(learn.beam_floor(lp, 'leo'), 111_000 * ((c + per * 30) * 0.1 + k) / 1.43, places=6)
+        self.assertAlmostEqual(learn.beam_floor(lp, 'leo', units=2.86, book=50_000),
+                               50_000 * ((c + per * 30) * 0.1 + k) / 2.86, places=6)
+        for junk in (None, {}, {'wear': None, 'kill_rate': 3, 'risk': 'x'}):
+            self.assertGreater(learn.beam_floor(junk, 'leo'), 0)
 
 
 if __name__ == '__main__':

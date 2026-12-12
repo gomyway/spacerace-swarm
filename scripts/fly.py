@@ -6,6 +6,7 @@ Every step was flown live on 2026-12-12 (see docs/PLAYBOOK.md). Run one phase at
     python3 scripts/fly.py build  --kit compute --tag pr  # lifter-<tag> + <kit>-kit-<tag> + fuel   (~$455k compute, ~$400k tender)
     python3 scripts/fly.py launch --tag pr --site-id edge-N   # refuel, bind programs, launch (holds through weather scrubs)
     python3 scripts/fly.py deploy --tag pr --site-id edge-N   # after arrival: deploy kit, bind site program, repair
+    python3 scripts/fly.py stow   --tag pr                    # after arrival: repack the spent lifter (keeps its NEV); scraps it only if the repack is refused
 
 --site-id is the edge-* id that upload_site_autonomy returned for the site program ($0 to upload). The server binds by
 that id, not by the program name, so launch and deploy refuse to send without it.
@@ -165,6 +166,18 @@ def cmd_build(api, a):
     api.act(acts, f'build-{a.tag}')
 
 
+def cmd_refuel(api, a):
+    # Load the lifter's tanks on the pad ahead of the window ($0 from Woomera stock): a refused receipt means the fuel
+    # is not in stock and must be bought first. Then `launch --no-refuel` (top up by hand if boil-off shows in the pulse).
+    lifter = lifter_of(a)
+    r = api.act([{'kind': 'refuel_assembly', 'assembly_id': lifter,
+                  'lox_tonnes': FUEL['lox'], 'lch4_tonnes': FUEL['lch4'], 'lh2_tonnes': FUEL['lh2']}], f'refuel-{a.tag}')
+    if not (r and r[0].get('ok')):
+        sys.exit(f'refuel NOT confirmed ({(r or [{}])[0].get("summary", "receipt missing")}): fuel is probably not in '
+                 'Woomera stock. Post it on issue #5 before buying any.')
+    print(f'{lifter} fuelled; launch later with --no-refuel')
+
+
 def cmd_launch(api, a):
     import preflight
     site = getattr(a, 'site', '') or site_for(a.kit)
@@ -172,10 +185,19 @@ def cmd_launch(api, a):
     if not ok and not api.dry:
         sys.exit('preflight FAILED: not launching (docs/LESSONS.md)')
     lifter = lifter_of(a)
-    api.act([{'kind': 'refuel_assembly', 'assembly_id': lifter,
-              'lox_tonnes': FUEL['lox'], 'lch4_tonnes': FUEL['lch4'], 'lh2_tonnes': FUEL['lh2']},
-             {'kind': 'bind_flight_software', 'assembly_id': lifter, 'phase': 'ascent', 'program_id': ASCENT},
-             {'kind': 'bind_site_autonomy', 'assembly_id': lifter, 'program_id': site_id_of(a)}], f'fuelbind-{a.tag}')
+    prep = [{'kind': 'refuel_assembly', 'assembly_id': lifter,
+             'lox_tonnes': FUEL['lox'], 'lch4_tonnes': FUEL['lch4'], 'lh2_tonnes': FUEL['lh2']},
+            {'kind': 'bind_flight_software', 'assembly_id': lifter, 'phase': 'ascent', 'program_id': ASCENT},
+            {'kind': 'bind_site_autonomy', 'assembly_id': lifter, 'program_id': site_id_of(a)}]
+    if getattr(a, 'no_refuel', False):   # rerun after a refused bind: the tanks are already full
+        prep = prep[1:]
+    r = api.act(prep, f'fuelbind-{a.tag}')
+    # Every one of these must come back ok BEFORE launch_transit: a lifter without a site program cooked at tick ~890
+    # (~$290k), and one without fuel or an ascent program is lost on the way up. A missing receipt counts as refused.
+    bad = [x.get('summary') for x in r or [] if not x.get('ok')]
+    if bad or len(r or []) < len(prep):
+        sys.exit(f'fuelbind not confirmed ({bad or "receipt missing"}): NOT launching. Fix it and rerun `launch` '
+                 '(add --no-refuel if the refuel receipt above was ok).')
     for attempt in range(8):
         launch = {'kind': 'launch_transit', 'assembly_id': lifter, 'destination_node': dest_of(a),
                   'launch_azimuth_deg': AZIMUTH_BY_DEST[dest_of(a)], 'kits': [f'{a.kit}-kit-{a.tag}'], 'weather_override': False}
@@ -218,6 +240,21 @@ def cmd_deploy(api, a):
         cmd_repair(api, a)
 
 
+def cmd_stow(api, a):
+    # After arrival, once the kit is off the lifter: repack the spent lifter into a stowed kit. It keeps its value in
+    # NEV (~$220k) and a kit cannot wreck and shatter into debris. Only if the repack is refused, scrap it: a lifter
+    # must never sit idle in orbit. Same as tender_mission.py's stow step.
+    lifter = lifter_of(a)
+    r = api.act([{'kind': 'repack_assembly', 'assembly_id': lifter}], f'stow-{a.tag}')
+    if r and r[0].get('ok'):
+        print(f'{lifter} repacked: it is a stowed kit at the node now.')
+        return
+    print(f"repack refused ({(r[0].get('summary') if r else 'receipt missing')}); scrapping {lifter} instead")
+    r = api.act([{'kind': 'scrap_assembly', 'assembly_id': lifter}], f'stow-scrap-{a.tag}')
+    if not (r and r[0].get('ok')):
+        sys.exit(f'repack and scrap both refused: {lifter} is idle in orbit. Stow or scrap it by hand NOW.')
+
+
 def cmd_scrap(api, a):
     # A spent lifter left in orbit becomes a wreck and then debris; scrap it as soon as the kit is off it.
     api.act([{'kind': 'scrap_assembly', 'assembly_id': lifter_of(a)}], f'scrap-{a.tag}')
@@ -234,7 +271,7 @@ def cmd_repair(api, a):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('phase', choices=['status', 'build', 'launch', 'deploy', 'scrap', 'repair'])
+    p.add_argument('phase', choices=['status', 'build', 'refuel', 'launch', 'deploy', 'stow', 'scrap', 'repair'])
     p.add_argument('--kit', choices=sorted(KITS), default='compute')
     p.add_argument('--tag', default='', help='your initials + a number, e.g. pr1 / ac1 (keeps labels unique)')
     p.add_argument('--lifter', default='', help='label of a lifter already on the pad (e.g. zerog-lifter-1): build the kit only')
@@ -244,19 +281,21 @@ def main(argv=None):
     p.add_argument('--site', default='', help='site program NAME for the preflight (default: by kit, see SITE_BY_KIT)')
     p.add_argument('--site-id', default='', help='the edge-* id upload_site_autonomy returned for that program ($0): '
                    'the server binds by this id, not by the name; launch and deploy refuse to send without it')
+    p.add_argument('--no-refuel', action='store_true', help='launch: skip refuel_assembly (rerun after the refuel '
+                   'receipt was ok and a bind was refused)')
     a = p.parse_args(argv)
     import spacerace
-    if a.phase in ('build', 'launch', 'deploy', 'scrap') and spacerace.HOLD and not a.dry:
+    if a.phase in ('build', 'refuel', 'launch', 'deploy', 'stow', 'scrap') and spacerace.HOLD and not a.dry:
         sys.exit('HOLD (Leo, 2026-12-12): no spending. leo_return is a Kessler debris field '
                  '(46 t, 100% collision risk) that destroyed compute-sat-1 and tender-1. Only `status` and '
                  '`repair` run until Leo lifts the hold; see docs/PLAYBOOK.md.')
     if a.phase in ('launch', 'deploy') and not a.dry and site_id_of(a) == NO_SITE_ID:
         sys.exit('launch/deploy need --site-id edge-*: upload_site_autonomy the site program ($0) and pass the id it '
                  'returns (the server binds by id, not by name). Nothing sent.')
-    if a.phase in ('build', 'launch', 'deploy', 'scrap') and not a.tag:
-        p.error('--tag is required for build/launch/deploy/scrap (e.g. --tag pr1)')
+    if a.phase in ('build', 'refuel', 'launch', 'deploy', 'stow', 'scrap') and not a.tag:
+        p.error('--tag is required for build/launch/deploy/stow/scrap (e.g. --tag pr1)')
     {'status': cmd_status, 'build': cmd_build, 'launch': cmd_launch,
-     'deploy': cmd_deploy, 'scrap': cmd_scrap, 'repair': cmd_repair}[a.phase](Api(dry=a.dry), a)
+     'deploy': cmd_deploy, 'refuel': cmd_refuel, 'stow': cmd_stow, 'scrap': cmd_scrap, 'repair': cmd_repair}[a.phase](Api(dry=a.dry), a)
 
 
 if __name__ == '__main__':

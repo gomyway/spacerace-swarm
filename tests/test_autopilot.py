@@ -21,7 +21,7 @@ def snap(cash=2.0e6, nev=2.5e6, risk=10.0, beam_supply=20.0, tick=3600):
 
 
 FLY_FF = {'flight_nodes': ['leo_freeflyer']}  # as if the freeflyer ascent twin had passed
-PAIR = {'beam_pair': {'max_usd': 600_000, 'until_tick': 9000, 'site_id': 'edge-42686'}}
+PAIR = {'beam_pair': {'max_usd': 600_000, 'until_tick': 9000, 'site_id': 'edge-42686', 'kit': 'beam1'}}
 
 
 def run(s, assets=(), state=None, grants=FLY_FF, **kw):
@@ -157,8 +157,9 @@ class AutopilotTest(unittest.TestCase):
 
 
     def test_beam_floor_matches_break_even(self):
-        self.assertAlmostEqual(ap.beam_floor(25.0, 0.002), 185, delta=6)
-        self.assertAlmostEqual(ap.beam_floor(40.0, 0.002), 200, delta=8)
+        # one-transmitter kit (bp-44947, ~$101k, ~1.43 MWh/tick): break-even ~$200 with a tender
+        self.assertAlmostEqual(ap.beam_floor(25.0, 0.002), 200, delta=6)
+        self.assertAlmostEqual(ap.beam_floor(40.0, 0.002), 220, delta=8)
         self.assertGreater(ap.beam_floor(25.0, 0.002, tender=False), 500)
         self.assertGreater(ap.beam_floor(None, 0.002), ap.beam_floor(100.0, 0.002) - 1)  # unknown risk = worst case
 
@@ -206,6 +207,56 @@ class AutopilotTest(unittest.TestCase):
         for g, hold, stopped, want in (({'deploy': True}, False, False, True), ({'deploy': True}, True, False, False),
                                        ({'deploy': True}, False, True, False), ({}, False, False, False)):
             self.assertEqual(ap.guard_inputs(policy, h, [LIFTER, TENDER], g, hold, stopped)[1], want)
+
+    def test_leo_rule_flies_the_pair_once_in_order_and_only_under_approval(self):
+        import json
+        import types
+        from unittest import mock
+        import spacerace
+        G = {'beamed_energy': {'max_usd': 5000, 'site_id': 'edge-42686', 'tag': 'lb9', 'kit': 'bp-44947'},
+             'tender': {'max_usd': 300000, 'cooldown_ticks': 10}, 'deploy': True}
+        state, ran = {}, []
+
+        def fake_run(cmd, **k):
+            ran.append(cmd)
+            return types.SimpleNamespace(returncode=0, stderr='', stdout='')
+
+        def leo(s, st, g=G, **kw):
+            return run(s, [LIFTER], st, grants=g, leo_rule=True, **kw)[1]
+
+        with mock.patch.object(ap, 'grants', lambda path=None: G), mock.patch.object(ap, 'save_state', lambda s: None), \
+                mock.patch.object(ap.subprocess, 'run', fake_run), mock.patch.object(spacerace, 'HOLD', False), \
+                mock.patch.object(ap, 'STOP', '/nonexistent/STOP'):
+            for d in (leo(snap(), state, g={}), leo(snap(), state, stopped=True), leo(snap(risk=60.0), state),
+                      leo(snap(cash=1.4e6), state), leo(snap(tick=8000), state),
+                      leo(snap(), {'fired': {'beamed_energy': {'tick': 1, 'result': 'running'}}})):
+                self.assertIsNone(d['choice'], d['leo_rule'])
+            d = leo(snap(), state)
+            self.assertEqual(d['choice']['step'], 'beamed_energy')
+            no_kit = dict(G, beamed_energy={k: v for k, v in G['beamed_energy'].items() if k != 'kit'})
+            self.assertIsNone(leo(snap(), state, g=no_kit)['choice'])          # never the two-transmitter 'beam'
+            with mock.patch.object(ap, 'STOP', __file__):                       # data/STOP blocks the paid step
+                self.assertIn('proposal', ap.act(d, state, auto_paid=True))
+            with mock.patch.object(spacerace, 'HOLD', True):
+                self.assertIn('proposal', ap.act(d, state, auto_paid=True))
+            self.assertEqual(ran, [])
+            self.assertIn('ran', ap.act(d, state, auto_paid=True))
+            self.assertEqual(ran[0][2:], ['launch', '--kit', 'beam1', '--lifter', 'zerog-lifter-1', '--tag', 'lb9', '--dest',
+                                          'leo_return', '--no-refuel', '--site', 'beam_site_v1b', '--site-id', 'edge-42686'])
+            self.assertIn('already fired', ap.act(d, json.loads(json.dumps(state)), auto_paid=True))   # after a restart
+            self.assertIsNone(leo(snap(tick=3605), state)['choice'])            # the tender's own cooldown (10 ticks)
+            d = leo(snap(tick=3611), state)
+            self.assertEqual(d['choice']['step'], 'tender')
+            self.assertIn('ran', ap.act(d, state, auto_paid=True))
+            self.assertEqual(ran[1][1:], ['scripts/tender_mission.py', '--execute', '--ok', '--build-lifter'])
+            self.assertIsNone(leo(snap(tick=3700), state)['choice'])
+            self.assertEqual(len(ran), 2)
+        policy, _ = run(snap(), [LIFTER])
+        h = pw.History()
+        h.add(snap())
+        self.assertEqual(ap.guard_inputs(policy, h, [LIFTER], {'deploy': True}, False, False, leo_rule=True), (75.0, True))
+        self.assertEqual(ap.guard_inputs(policy, h, [LIFTER], {'deploy': True, 'beam_floor': 90}, False, True, leo_rule=True),
+                         (90.0, False))
 
 
     def test_negative_edge_blocks_unless_beam_pair_approved(self):
@@ -267,7 +318,7 @@ class AutopilotTest(unittest.TestCase):
         self.assertEqual(d['action'], 'hold')
 
     def test_ruin_limits_are_hard_even_for_approved_pair(self):
-        _, d = run(snap(beam_supply=400.0, nev=2.0e6), [LIFTER], {'peak': 2.0e6}, grants=PAIR)   # W ~$469k > 20 % of $2M
+        _, d = run(snap(beam_supply=400.0, nev=1.9e6), [LIFTER], {'peak': 1.9e6}, grants=PAIR)   # W ~$389k > 20 % of $1.9M
         self.assertEqual(d['action'], 'hold')
         self.assertTrue(any('worst-case loss' in w for b in d['top_blocked'] for w in b['why']))
         s = snap(beam_supply=400.0)
@@ -275,13 +326,16 @@ class AutopilotTest(unittest.TestCase):
         _, d = run(s, [LIFTER], grants=PAIR)
         self.assertEqual(d['action'], 'hold')
         self.assertTrue(any('off-Earth book' in w for b in d['top_blocked'] for w in b['why']))
-        for kw, st in (({'cash': 1.9e6}, {}), ({}, {'peak': 3.0e6}), ({}, {})):   # cash floor, drawdown, endgame
+        for kw, st in (({'cash': 1.85e6}, {}), ({}, {'peak': 3.0e6}), ({}, {})):   # cash floor, drawdown, endgame
             _, d = run(snap(beam_supply=400.0, **kw), [LIFTER], st, grants=PAIR,
                        **({'score_tick': 3900} if not kw and not st else {}))
             self.assertEqual(d['action'], 'hold', (kw, st))
 
     def test_done_step_never_reruns(self):
-        _, d = run(snap(beam_supply=400.0), [LIFTER], {'missions': {'beam_pair': 'done'}}, grants=PAIR)
+        pair = 'beamed_energy to leo_return (lifter paid) +tender (needs a tender launch first)'
+        self._fake([dict(name=pair, feasible=True, cash_usd=190_000, nev_delta_usd=ap.LIFTER_BOOK + ap.TENDER_LAUNCH,
+                         deploy_rule_usd_per_tick=None)])
+        _, d = run(snap(), [LIFTER], {'missions': {'beam_pair': 'done'}}, grants=PAIR)
         self.assertEqual(d['action'], 'hold')
         self.assertTrue(any('already done' in w for b in d['top_blocked'] for w in b['why']))
 
@@ -315,7 +369,7 @@ class AutopilotTest(unittest.TestCase):
         self.assertTrue(res.startswith('ran'), res)
         cmds = [c for c, _ in calls]
         self.assertIn('preflight.py', cmds[0][1])
-        self.assertEqual(cmds[0][cmds[0].index('--kit') + 1], 'beam')
+        self.assertEqual(cmds[0][cmds[0].index('--kit') + 1], 'beam1')
         self.assertEqual([c[2] for c in cmds[1:3]], ['build', 'launch'])
         for c in cmds[1:3]:
             self.assertIn('zerog-lifter-1', c)
@@ -396,6 +450,65 @@ class AutopilotTest(unittest.TestCase):
                 sys.modules.pop('opportunities', None)
             else:
                 sys.modules['opportunities'] = old
+
+    def test_pad_foreign_ignores_every_ap_tag(self):
+        ours = [{'label': l, 'node_id': 'earth_woomera'} for l in ('beam-kit-ap2', 'lifter-ap12', 'kit-ap3-x')]
+        self.assertEqual(ap.pad_foreign([LIFTER] + ours), [])
+        self.assertEqual(ap.pad_foreign([{'label': 'beam-kit-lap1', 'node_id': 'earth_woomera'}]), ['beam-kit-lap1'])
+
+    def test_beam_pair_without_beam1_kit_never_runs(self):
+        g = {'beam_pair': dict(PAIR['beam_pair'], kit='beam')}
+        _, d = run(snap(beam_supply=400.0), [LIFTER], grants=g)
+        import spacerace
+        old = (spacerace.HOLD, ap.subprocess.run, ap.STOP)
+        calls = []
+        spacerace.HOLD, ap.subprocess.run, ap.STOP = False, lambda *a, **k: calls.append(a), '/nonexistent/STOP'
+        try:
+            self.assertIn('beam1', ap.act(copy.deepcopy(d), {}, True, g))
+        finally:
+            spacerace.HOLD, ap.subprocess.run, ap.STOP = old
+        self.assertEqual(calls, [])
+
+    def test_opportunities_go_to_executor_with_gated_ctx(self):
+        import types
+        from unittest import mock
+        seen = []
+
+        def fake_execute(opp, ctx):
+            seen.append((opp, ctx))
+            return {'status': 'refused', 'reasons': ['x'], 'sent': []}
+        policy, d = run(snap(), [LIFTER, TENDER])
+        d = dict(d, result='proposal only', proposals=[{'kind': 'rfp', 'title': 't'}, {'kind': 'fleet', 'title': 'f'}])
+        posted = []
+        client = types.SimpleNamespace(post_actions=lambda b: posted.append(b) or (200, {'ok': True}))
+        human = {'label': 'beam-kit-pr1', 'node_id': 'earth_woomera'}
+        with mock.patch('executor.execute', fake_execute):
+            out = ap.run_opportunities(d, policy, snap(), [LIFTER, human], {}, client, {'opportunities': {}})
+            self.assertEqual([o['status'] for o in out], ['refused', 'refused'])   # fleet never reaches the executor
+            self.assertEqual(len(seen), 1)
+            ctx = seen[0][1]
+            self.assertEqual((ctx['tick'], ctx['cash'], ctx['pad_foreign']), (3600, 2.0e6, ['beam-kit-pr1']))
+            self.assertTrue(ctx['window_open']('leo_return'))
+            self.assertEqual(ctx['grants'], {'opportunities': {}})
+            body = {'actions': [{'kind': 'submit_rfp_bid', 'rfp_id': 'r', 'ask_payout': 1}]}
+            with mock.patch('spacerace.HOLD', True):
+                self.assertEqual(ctx['post_actions'](body)[0], 0)                 # HOLD: never posts
+            with mock.patch('spacerace.HOLD', False), mock.patch.object(ap, 'STOP', '/nonexistent/STOP'):
+                self.assertEqual(ctx['post_actions']({'actions': [{'kind': 'build_assembly'}]})[0], 0)   # not whitelisted
+                self.assertEqual(ctx['post_actions'](body), (200, {'ok': True}))
+            self.assertEqual(posted, [body])
+            st = {'fired': {'beamed_energy': {'result': 'running'}}}
+            self.assertEqual(ap.run_opportunities(d, policy, snap(), [], st, client, {}, leo_rule=True)[0]['status'], 'skipped')
+            self.assertEqual(ap.run_opportunities(dict(d, result='ran x'), policy, snap(), [], {}, client, {})[0]['status'],
+                             'skipped')
+
+    def test_learned_keeps_priors_while_est(self):
+        thin = ap.learned([dict(snap(), tick=t) for t in range(3600, 3610)])
+        self.assertEqual(thin['kill_rate'], {})                                   # 'est.': hit_rate keeps P_KILL
+        long = ap.learned([dict(snap(), tick=t) for t in range(3000, 3600, 2)])
+        self.assertIn('leo_return', long['kill_rate'])
+        h = pw.History(learned=long)
+        self.assertEqual(h.hit_rate('leo_return'), long['kill_rate']['leo_return']['mean'])
 
 
 if __name__ == '__main__':

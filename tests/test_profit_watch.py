@@ -114,6 +114,41 @@ class ProfitWatchTest(unittest.TestCase):
         self.assertEqual(o['policy'], 'deploy')
         self.assertLess(pw.appraise(s, h, 'orbital_compute', 'leo_return', True, True, stress=True), o['nev_delta_usd'] - 1000)
 
+    # ---- one-transmitter beam station and learned params ------------------------------------------------------------
+    def test_beam_is_the_buildable_one_transmitter_station(self):
+        import json
+        cat = json.load(open(os.path.join(os.path.dirname(__file__), '..', 'fixtures', 'v1_catalog.json')))
+        cost = {m['kind']: m['import_cost'] for m in cat['modules']}
+        self.assertEqual(sum(cost[k] for k in pw.BEAM_MODULES), sum(pw.BEAM_MODULES.values()))   # matches the catalog
+        r = pw.RESOURCES['beamed_energy']
+        self.assertAlmostEqual(r['kit'], 101_010, delta=1)
+        self.assertAlmostEqual(r['units'], 1.43, delta=0.01)
+        # break-even with a tender at 25 % risk is ~$200/MWh (book x (wear x repair frac + P_kill) / units)
+        be = r['kit'] * pw.APPRAISE * (pw.wear(25) * pw.REPAIR_PARTS_FRAC + pw.P_KILL) / (r['units'] * (1 - pw.FEE))
+        self.assertAlmostEqual(be, 200, delta=10)
+        names = [o['name'] for o in pw.evaluate(SNAP)]
+        self.assertIn('launch beam sat to leo_return (marginal cost)', names)
+        self.assertFalse(any('beam x2' in n for n in names))
+
+    def test_learned_params_replace_priors(self):
+        s = self.snap()
+        base = pw.History()
+        base.add(s)
+        self.assertAlmostEqual(base.wear(50), pw.wear(50))
+        learned = pw.History(learned={'kill_rate': {'leo_return': {'mean': 0.01}}, 'wear': (0.001, 0.0001, 30)})
+        learned.add(s)
+        self.assertEqual(learned.hit_rate('leo_return'), 0.01)
+        self.assertEqual(learned.hit_rate('leo_freeflyer'), base.hit_rate('leo_freeflyer'))   # node not learned
+        self.assertAlmostEqual(learned.wear(50), 0.006)
+        thin = pw.History(learned={'wear': (0.5, 0.5, 3)})                                     # under WEAR_MIN_N
+        self.assertAlmostEqual(thin.wear(50), pw.wear(50))
+        a, b = (pw.appraise(s, h, 'beamed_energy', 'leo_return', True, True) for h in (base, learned))
+        self.assertIn('hit 10.0/1000', b['note'])
+        self.assertNotEqual(a['nev_delta_usd'], b['nev_delta_usd'])
+        flat = pw.History(learned={'wear': (0.001, 0.0, 30)})
+        flat.add(s)
+        self.assertIn(pw.max_risk(s, flat, 'beamed_energy', 'leo_return', True), (None, 100.0))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -132,6 +132,53 @@ class Rideshare(NoNetwork):
         self.assertEqual(run({'tick': TICK, 'listings': ls}), [])
 
 
+class Structured(NoNetwork):
+    def test_rfp_fields(self):
+        r = rfp('p', kind='sustained_power', commodity=None, target_node='leo_return', min_kw=40)
+        o = run(rfps=[r])[0]
+        self.assertEqual((o['rfp_id'], o['payout_cap_usd'], o['deadline_tick'], o['service'], o['node']),
+                         ('p', 900000.0, TICK + 100, 'sustained_power', 'leo_return'))
+        self.assertIs(o['rfp'], r)
+
+    def test_zero_g_inputs(self):
+        book = {'orders': [{'id': 'o1', 'commodity': 'water_ice', 'side': 'sell', 'limit_price': 5000, 'quantity': 3,
+                            'node_id': 'earth_woomera'}, {'commodity': 'metals', 'side': 'sell'}]}
+        o = run(book=book)[0]
+        self.assertEqual(o['inputs'], [dict(commodity='water_ice', tonnes=3.0, usd_per_t=5000.0, order_id='o1',
+                                            node_id='earth_woomera', price=5000.0, quantity=3.0)])
+
+    def test_rideshare_listing_and_contract(self):
+        lifter = {'label': 'lifter-2', 'node_id': 'earth_woomera', 'capacity_t': 3.0}
+        ls = [{'id': 'L1', 'service_kind': 'launch_rideshare', 'description': 'seeking', 'capacity': 2, 'unit_price': 30000}]
+        cs = [{'contract_id': 'c9', 'status': 'proposed', 'service_kind': 'launch_rideshare', 'payment': 80000,
+               'escrowed': True, 'terms': {'quantity': 2.0}},
+              {'contract_id': 'c10', 'status': 'active', 'service_kind': 'launch_rideshare', 'payment': 1, 'terms': {'quantity': 1}}]
+        out = run({'tick': TICK, 'listings': ls, 'contracts': {'contracts': cs}, 'lifter': lifter})
+        self.assertEqual([(o['kind'], o['id'], o['tonnes'], o['usd_per_t']) for o in out],
+                         [('rideshare', 'listing-L1', 2.0, 30000.0), ('rideshare', 'p2p-c9', 2.0, 40000.0)])
+        self.assertIs(out[0]['lifter'], lifter)
+        self.assertEqual(out[1]['proposal']['contract_id'], 'c9')
+
+    def test_fleet(self):
+        macro = {'beamed_energy': {'clearing_price_usd': 248.0}}
+        nodes = [{'id': 'leo_return', 'launch_window_open': False}, {'id': 'leo_freeflyer', 'launch_window_open': True}]
+        o = run({'tick': TICK, 'macro': macro, 'nodes': nodes})
+        self.assertEqual(kinds(o), ['fleet'])
+        o = o[0]
+        self.assertEqual((o['kit'], o['site'], o['tag_prefix'], o['node']), ('beam1', 'beam_site_v1b', 'ap', 'leo_freeflyer'))
+        self.assertEqual(o['est_edge_usd'], round(48 * 1.43 * (10080 - TICK)))
+        cat = {'macro_economy': {'sectors': macro}}
+        self.assertEqual(kinds(run({'tick': TICK, 'catalog': cat, 'nodes': {'leo_return': {'window_open': True}}})), ['fleet'])
+
+    def test_fleet_silent(self):
+        open_ = [{'id': 'leo_return', 'launch_window_open': True}]
+        for snap in ({'macro': {'beamed_energy': {'clearing_price_usd': 200}}, 'nodes': open_},
+                     {'macro': {'beamed_energy': {'clearing_price_usd': 300}}, 'nodes': [{'id': 'leo_return'}]},
+                     {'macro': {'beamed_energy': {'clearing_price_usd': 300}}, 'nodes': [{'id': 'moon', 'window_open': True}]},
+                     {'macro': {}, 'nodes': open_}, {'macro': 'x', 'nodes': open_}):
+            self.assertEqual(run(dict(snap, tick=TICK)), [], snap)
+
+
 class Malformed(NoNetwork):
     def test_never_raises(self):
         junk = (None, 0, 'x', [], {}, [None, 1, 'a'], {'orders': 'x'}, {'rfps': {'a': 1}}, {'orders': [None, {'side': None}]},
@@ -144,7 +191,7 @@ class Malformed(NoNetwork):
                         out = opportunities(s, b, r, tl)
                         self.assertIsInstance(out, list)
                         for o in out:
-                            self.assertEqual(set(o), {'kind', 'title', 'why', 'action'})
+                            self.assertLessEqual({'kind', 'title', 'why', 'action'}, set(o))
                             self.assertEqual(o['action'], 'propose')
 
     def test_partial_junk_keeps_good_rows(self):
