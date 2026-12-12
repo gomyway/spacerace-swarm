@@ -247,6 +247,17 @@
       "brownout_ticks": 0,
       "fee_usd": 750,
       "notes": "Leo's agent 2026-12-12 (debris-evade fix c9b9953): min health 0.995, duty 0.38, no vm_fault"
+    },
+    {
+      "program": "compute_site_v2",
+      "scenario": "high_heat",
+      "seed": 42,
+      "survived": true,
+      "final_health": 1.0,
+      "overheat_ticks": 0,
+      "brownout_ticks": 0,
+      "fee_usd": 750,
+      "notes": "Leo's agent 2026-12-12 (debris-evade fix c9b9953): min health 1.0, duty 0.69, bus 332-338 K, no vm_fault"
     }
   ]
 }
