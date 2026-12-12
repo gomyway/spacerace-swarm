@@ -48,7 +48,7 @@ class AutopilotTest(unittest.TestCase):
         self.assertEqual(d['action'], 'hold')
 
     def test_cash_floor_and_spend_share(self):
-        _, d = run(snap(cash=1.6e6), [LIFTER, TENDER])
+        _, d = run(snap(cash=0.7e6), [LIFTER, TENDER])
         self.assertEqual(d['action'], 'hold')
 
     def test_drawdown_defends(self):
@@ -224,7 +224,7 @@ class AutopilotTest(unittest.TestCase):
                 mock.patch.object(ap.subprocess, 'run', fake_run), mock.patch.object(spacerace, 'HOLD', False), \
                 mock.patch.object(ap, 'STOP', '/nonexistent/STOP'):
             for d in (leo(snap(), state, g={}), leo(snap(), state, stopped=True), leo(snap(risk=60.0), state),
-                      leo(snap(cash=1.4e6), state), leo(snap(tick=8300), state),
+                      leo(snap(cash=0.7e6), state), leo(snap(tick=8300), state),
                       leo(snap(), {'fired': {'beamed_energy': {'tick': 1, 'result': 'running'}}})):
                 self.assertIsNone(d['choice'], d['leo_rule'])
             d = leo(snap(), state)
