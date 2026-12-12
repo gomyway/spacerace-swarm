@@ -11,9 +11,11 @@ import os
 import re
 import uuid
 
-# Directive kinds CONTRACTS.md names: the fuel order (economy.fuel_order), its spot_trade
-# actions, an RFP bid and a consortium proposal.
-KINDS = ("fuel", "spot_trade", "submit_rfp_bid", "propose_consortium")
+# Directive kinds = the action kinds CONTRACTS.md names: spot_trade (the fuel order of
+# economy.fuel_order is spot_trade actions), an RFP bid and a consortium proposal.
+KINDS = ("spot_trade", "submit_rfp_bid", "propose_consortium")
+# A proposal the LLM phrases as a fuel request is stored as the spot_trade it stands for.
+ALIASES = {"fuel": ("spot_trade", {"purpose": "fuel"})}
 MAX_PROPOSALS = 8
 EXPIRY_TICKS = 16  # the stream's retention window
 MODEL = "claude-fable-5-2"
@@ -75,6 +77,9 @@ def propose(conn, llm):
 
     ids, rejected = [], []
     for item in _parse(response)[:MAX_PROPOSALS]:
+        if isinstance(item, dict) and item.get("kind") in ALIASES and isinstance(item.get("params", {}), dict):
+            kind, extra = ALIASES[item["kind"]]
+            item = {"kind": kind, "params": {**extra, **item.get("params", {})}}
         if not (isinstance(item, dict) and item.get("kind") in KINDS and isinstance(item.get("params", {}), dict)):
             rejected.append(item)
             continue
