@@ -74,7 +74,8 @@
       "overheat_ticks": 0,
       "brownout_ticks": 0,
       "fee_usd": 750,
-      "notes": "same duty-0 bug"
+      "notes": "BUG: same duty-0 bug",
+      "known_bug": "duty_cycle 0 (same as the cme_storm v1c run): survived by doing nothing"
     },
     {
       "program": "compute_site_v1d",

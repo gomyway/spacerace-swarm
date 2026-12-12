@@ -1,7 +1,7 @@
 # compute_site_v2: v1 (flight-proven on compute-sat-1) hardened with the spacerace-swarm site design.
 # Kept from v1: dual coolant, auto_repair always (except in darkness while healthy), priority 1, evade on in_conjunction or risk > 5 %,
 #   battery_pct as % or 0-1 fraction, battery ladder when the power-budget fields are missing.
-# Added: None-safe reads (a VmError latches full power draw), SEL -> duty 0 + power cycle,
+# Added: v1e ullage-driven cryocooler (before any early return), None-safe reads (a VmError latches full power draw), SEL -> duty 0 + power cycle,
 #   flare / CME-imminent duty cap, stateless Loop-A/B leak isolation, power budget when fields exist,
 #   integral duty limit on measured bus temperature (no radiator model: the sim runs ~70 K cooler than the stand).
 T_SET = 332.0      # mean bus setpoint under the 335 K junction derate (PLAN item 3); sim: 335 -> +9% high_heat PFLOPs
@@ -35,7 +35,16 @@ def step_site(telem, mem):
             loop = 2
         if pa - pb > LEAK_GAP:
             loop = 1
-    cmd = {'enabled': True, 'priority': 1, 'coolant_loop': loop, 'auto_repair': True}
+    # Cryocooler from v1e: keeps propellant aboard (e.g. climb hydrolox) below the 285 kPa relief-vent pressure.
+    ull = max(num(telem, 'lox_ullage_kpa', 0.0), num(telem, 'lh2_ullage_kpa', 0.0), num(telem, 'lch4_ullage_kpa', 0.0))
+    cryo = 0.0
+    if ull > 240.0:
+        cryo = 4.0
+    if ull > 270.0:
+        cryo = 8.0
+    if ull > 290.0:
+        cryo = 12.0
+    cmd = {'enabled': True, 'priority': 1, 'coolant_loop': loop, 'auto_repair': True, 'cryocooler_kw': cryo}
     if flag(telem, 'sel_latched'):
         cmd['avionics_power_cycle'] = True
         cmd['duty_cycle'] = 0.0

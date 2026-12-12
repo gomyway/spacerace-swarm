@@ -23,9 +23,10 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+import spacerace  # noqa: E402
 from spacerace import client, vehicle, vm_lint, vmcheck  # noqa: E402
 
-HOLD = True  # team spending hold (Leo, issue #5); set False only when Leo lifts it
+HOLD = spacerace.HOLD  # team spending hold (spacerace/__init__.py); tests patch this
 STEPS = ['build', 'fuel', 'software', 'launch', 'deploy']
 CONFIRM = 'LAUNCH'
 ASCENT = 'programs/ascent_v2.py'              # ascent_v1 + 34 t S1 landing reserve (sim: 181.6 x 216.5 km w/ 11.95 t)

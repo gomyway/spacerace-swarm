@@ -12,10 +12,14 @@ class MeoComputeTest(unittest.TestCase):
         self.assertAlmostEqual(dv, 3440, delta=60)      # LEO 400 km -> 20,200 km, coplanar
         self.assertAlmostEqual(tof, 2.98, delta=0.05)   # half the transfer-ellipse period
 
-    def test_fuel_fits_frame_tank_and_lifter_leftover(self):
-        need = m.prop_needed_t(m.hohmann()[0]) * m.MARGIN
-        self.assertLess(need, 16.0)                     # worst-case lifter leftover with a 9.5 t payload
-        self.assertLess(need, 18.0)                     # frame_orbital propellant capacity
+    def test_plane_change_includes_raan(self):
+        self.assertAlmostEqual(m.plane_angle_deg(), 52.63, delta=0.05)   # normals of (51.64, 112) and (55, 45)
+        self.assertAlmostEqual(m.plane_angle_deg((51.64, 0.0), (55.0, 0.0)), 3.36, delta=0.01)
+
+    def test_current_design_is_refused_as_infeasible(self):
+        ok, need = m.feasible()
+        self.assertFalse(ok)                              # ~5 km/s needs >20 t; tank is 12 t
+        self.assertGreater(need, 20.0)
 
     def test_batches_are_fixed_and_complete(self):
         b = m.batches()

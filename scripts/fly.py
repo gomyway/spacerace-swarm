@@ -170,7 +170,8 @@ def main():
     p.add_argument('--kit', choices=sorted(KITS), default='compute')
     p.add_argument('--tag', default='', help='your initials + a number, e.g. pr1 / ac1 (keeps labels unique)')
     a = p.parse_args()
-    if a.phase in ('build', 'launch', 'deploy'):
+    import spacerace
+    if a.phase in ('build', 'launch', 'deploy') and spacerace.HOLD:
         sys.exit('HOLD (Leo, 2026-12-12): no spending. leo_return is a Kessler debris field '
                  '(46 t, 100% collision risk) that destroyed compute-sat-1 and tender-1. Only `status` and '
                  '`repair` run until Leo lifts the hold; see docs/PLAYBOOK.md.')
