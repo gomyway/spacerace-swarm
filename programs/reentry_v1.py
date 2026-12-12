@@ -1,9 +1,5 @@
-# reentry_v1: atmospheric_reentry flight program for the zero-g return capsule.
-# Author: Alan. Ported unchanged in logic from origin/design-alan:gnc/reentry.py
-# (only this header was rewritten; the credit is kept in comments, like ascent_v1, because
-# the flight VM grammar in /docs/flight-vm does not list string-expression statements).
-# Flight VM subset (/docs/flight-vm section 1): def step(telem, mem) -> command dict.
-# Entry: max-|aoa| lifting flight; bank modulates the vertical lift fraction u = cos(bank).
+# atmospheric_reentry flight software (VM-legal: docs/flight-vm.md). Reads everything from telem.
+# Entry: max-|aoa| lifting flight; bank modulates the vertical lift fraction u = cos(bank)
 #   u tracks a sink-rate reference (prevents skip-out, flattens the dive); g/heat overrides force lift-up.
 # Terminal: if mass > chute_max_mass_t (or no chutes) fire retro, tracking a braking-curve
 #   descent-rate reference so touchdown <= max_touchdown_speed_ms.

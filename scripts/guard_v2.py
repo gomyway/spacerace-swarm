@@ -1,0 +1,599 @@
+"""Guard v2: conservative repack guard (Alan's spec, issue #5, 2026-12-12 21:08Z and 21:10Z). $0 to run.
+
+    python3 scripts/guard_v2.py --dry                        # print and log decisions, send nothing (run one window first)
+    python3 scripts/guard_v2.py --operator leo               # live: repack / repair only
+    python3 scripts/guard_v2.py --operator leo --allow-deploy --kit kit-38028:leo_return:compute_site_v2:0.65:compute-lt2
+
+It reads only free endpoints (FREE: the company stream, /v1/catalog, whoami; anything else raises, so the metered
+/v1/company/telemetry and /state can never be called) and sends only repack_assembly, repair_assembly,
+scrap_assembly (only for one of our own wrecks, health <= 0.05) and cancel_queued_command, plus deploy_kit +
+bind_site_autonomy behind --allow-deploy (any other action kind raises). It never builds, buys, fuels, launches or
+bids, and never touches a healthy lifter.
+
+SCRAP: any of our off-Earth assets at health <= 0.05 is a wreck; it is scrapped at once (a wreck shatters about 50
+ticks later into 8-14 t of debris that hits our other assets). CANCEL: a deploy the server queued for a later uplink
+pass is cancelled (cancel_queued_command) if a stow trigger fires at its node before it executes.
+
+STOW (repack_assembly, the same tick, all exposed assets in one batch) on any one of:
+  R1 debris at the node jumped >= +0.5 t since the last read      R6 health < 0.75 with a tender (repair below 0.90)
+  R2 a new recent_impacts entry at the node                       R7 health slope <= -0.006 per tick over 5 ticks
+  R3 debris > 4 t                                                 R8 health unknown 3+ ticks, no fresh pulse 5+ ticks,
+  R4 median of the last 10 risk reads > 45 %                         or health_bucket not nominal
+  R5 health < 0.80 with no tender at the node                     R9 sector price below break-even for 10 ticks
+  R10 the tick went backwards or stream_epoch changed: every stow of the last 40 ticks is sent again
+A missing `health` (beacon ticks) is UNKNOWN, never 0. Each send has a fresh idempotency key; a stow with no OK
+receipt after 2 ticks is sent again until the receipt is OK or the asset is gone from the pulse.
+
+DEPLOY (deploy_kit + bind_site_autonomy + repair_assembly in ONE batch) is OFF unless --allow-deploy, never runs under
+the team spend HOLD, and needs all of: D1 no trigger at the node for 30 ticks; D2 debris <= 2 t and median risk
+<= 40 %; D3 30 ticks since the kit was stowed; D4 kit health at stow >= 0.80 without a tender (with one, the asset is
+stowed again if it is below 0.85 after the same-batch repair); D5 one of our assets at the node is in a
+high_gain_pass (unknown = blocked; --skip-pass-check waives); D6 a site program is known for the bus.
+
+TENDER (E4): a tender (label contains "tender") stays stowed. With --allow-deploy and --tender-parts-t >= 0.5 the
+guard runs deploy -> repair -> repack: it deploys the tender kit and repairs in one batch when an asset at its node
+is below 0.90, and repacks it when nothing there is below 0.90 or after 6 ticks. With a tender available the health
+stow threshold is 0.75 (R6) instead of 0.80 (R5). The free pulse does not show node inventory, so "the tender has
+>= 0.5 t parts" is the operator's word (--tender-parts-t).
+R2 reads catalog `recent_impacts` rows by their `id` and `node_id` (live shape at tick 3414: id, tick, node_id, kind,
+debris_added_t, summary); the list holds only the last few impacts game-wide, so it is read every loop.
+
+One instance (lockfile data/guard.lock), one named operator. Decisions go to data/guard/log.jsonl, one JSON line each
+with tick, asset, action, rule and inputs; spacerace.status_server shows them on /logs. Exits 2 after 5 errors in a row.
+"""
+import argparse
+import hashlib
+import json
+import os
+import statistics
+import sys
+import time
+from collections import deque
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+sys.path.insert(0, ROOT)
+
+FREE = ('/v1/company/stream', '/v1/catalog', '/v1/company/whoami')
+ACTIONS_PATH = '/v1/company/actions'
+PROTECT_KINDS = ('repack_assembly', 'repair_assembly', 'scrap_assembly', 'cancel_queued_command')
+DEPLOY_KINDS = ('deploy_kit', 'bind_site_autonomy')
+LOG_PATH = os.path.join(ROOT, 'data', 'guard', 'log.jsonl')
+LOCK_PATH = os.path.join(ROOT, 'data', 'guard.lock')
+
+CFG = {
+    'debris_jump_t': 0.5, 'debris_max_t': 4.0, 'risk_median_max': 45.0, 'risk_reads': 10,
+    'health_min': 0.80, 'health_min_tender': 0.75, 'repair_below': 0.90, 'slope_max': -0.006, 'slope_ticks': 5,
+    'unknown_ticks': 3, 'stale_ticks': 5, 'price_ticks': 10, 'price_min': {'beam': 250.0, 'compute': 200.0},
+    'restow_window': 40, 'receipt_ticks': 2, 'repack_floor': 0.50, 'wreck_health': 0.05, 'tender_cycle_ticks': 6,
+    'deploy_quiet_ticks': 30, 'deploy_debris_max_t': 2.0, 'deploy_risk_median_max': 40.0, 'deploy_dwell_ticks': 30,
+    'deploy_kit_health': 0.80, 'deploy_health_after_repair': 0.85, 'tender_parts_min_t': 0.5,
+}
+SITE_FOR = {'beam': 'beam_site_v1', 'compute': 'compute_site_v2'}       # D6
+
+
+def _is_tender(label):
+    return 'tender' in str(label or '').lower()
+
+
+def _impact_at(entry, nid):
+    """Catalog recent_impacts rows carry node_id (seen live at tick 3414); fall back to any mention of the node."""
+    if isinstance(entry, dict) and entry.get('node_id'):
+        return entry['node_id'] == nid
+    return nid in json.dumps(entry)
+
+
+def _impact_id(entry):
+    if isinstance(entry, dict) and entry.get('id'):
+        return str(entry['id'])
+    return hashlib.sha1(json.dumps(entry, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def sector_of(label):
+    s = str(label or '').lower()
+    return 'beam' if ('beam' in s or 'spt' in s) else 'compute' if 'compute' in s else None
+
+
+class Io:
+    """The only door to the server: GETs from the FREE allowlist, POSTs of allowed action kinds, nothing else."""
+
+    def __init__(self, request, allow_deploy=False, dry=False):
+        self.request, self.allow_deploy, self.dry = request, allow_deploy, dry
+
+    def get(self, path, params=None):
+        if path not in FREE:
+            raise PermissionError(f'{path} is not on the free allowlist; refusing')
+        status, body = self.request('GET', path, params=params)
+        if status != 200 or not isinstance(body, dict):
+            raise RuntimeError(f'GET {path}: HTTP {status}')
+        return body
+
+    def send(self, key, actions, wrecks=()):
+        allowed = PROTECT_KINDS + (DEPLOY_KINDS if self.allow_deploy else ())
+        for a in actions:
+            if a.get('kind') not in allowed:
+                raise PermissionError(f"action kind {a.get('kind')!r} is not allowed for the guard; refusing")
+            if a['kind'] == 'scrap_assembly' and a.get('assembly_id') not in wrecks:
+                raise PermissionError(f"scrap_assembly {a.get('assembly_id')!r}: not one of our wrecks; refusing")
+        if self.dry or not actions:
+            return None
+        status, body = self.request('POST', ACTIONS_PATH, json={'idempotency_key': key, 'actions': actions})
+        if status != 200:
+            raise RuntimeError(f'POST actions: HTTP {status}')
+        return body
+
+
+class Guard:
+    """Pure decision logic: step(obs) -> (batches, decisions). No I/O, no clock; tests drive it tick by tick.
+
+    obs = {tick, epoch, pulse_tick, assemblies (newest pulse or None), receipts [{tick, ok, summary, created_id}],
+           nodes {id: {risk, debris}}, impacts [raw catalog entries], prices {beam, compute}}
+    """
+
+    def __init__(self, cfg=None, allow_deploy=False, hold=True, kits=(), tender_parts_t=0.0, skip_pass_check=False,
+                 nonce='g'):
+        self.cfg = dict(CFG, **(cfg or {}))
+        self.allow_deploy, self.hold, self.tender_parts_t = allow_deploy, hold, tender_parts_t
+        self.skip_pass_check, self.nonce, self.sends = skip_pass_check, nonce, 0
+        self.tick = self.epoch = self.start_tick = self.pulse_tick = None
+        self.asm = {}            # assembly_id -> newest pulse row
+        self.health = {}         # assembly_id -> {'h', 'tick', 'hist': deque[(tick, h)], 'unknown': n}
+        self.node = {}           # node_id -> {'risks': deque, 'debris', 'impacts': set|None, 'trigger_tick'}
+        self.low_price = {'beam': 0, 'compute': 0}
+        self.want = {}           # assembly_id -> stow we want: {'tick', 'rules', 'label', 'node', 'health', 'done'}
+        self.pending = {}        # idempotency key -> {'kind', 'ids', 'tick'}
+        self.kits = {}           # kit_id -> {'node', 'site', 'health', 'label', 'stow_tick'}
+        self.deployed = {}       # label -> {'tick', 'kit_id'}: deploys awaiting the post-repair health check (D4)
+        self.blocked = {}        # kit_id -> last logged block reasons
+        self.wrecks = set()      # our off-Earth assets at health <= 0.05: the only things scrap_assembly may name
+        self.queued = {}         # command_id -> {'kit_id', 'node', 'label', 'execute_tick'}: deploys awaiting a pass
+        self.seen = {}           # assembly_id -> first tick it was seen exposed (tender cycle age)
+        for k in kits:
+            self.kits[k['kit_id']] = dict(k, stow_tick=None)
+
+    # ---- helpers
+    def _key(self, what):
+        self.sends += 1
+        return f'guard-{what}-{self.tick}-{self.nonce}{self.sends}'
+
+    def _node(self, nid):
+        return self.node.setdefault(nid, {'risks': deque(maxlen=self.cfg['risk_reads']), 'debris': None,
+                                          'impacts': None, 'trigger_tick': None})
+
+    def _median_risk(self, nid):
+        r = self._node(nid)['risks']
+        return statistics.median(r) if r else None
+
+    def _exposed(self, a):
+        node = str(a.get('node_id') or '')
+        return bool(node) and not node.startswith('earth') and not a.get('in_transit') \
+            and 'lifter' not in str(a.get('label') or '').lower()
+
+    def _tender_at(self, nid):
+        """A deployed, working tender with parts at the node: repairs there are possible right now."""
+        if self.tender_parts_t < self.cfg['tender_parts_min_t']:
+            return False
+        return any(_is_tender(a.get('label')) and a.get('node_id') == nid and self._exposed(a)
+                   and (self.health.get(i, {}).get('h') or 0) >= 0.5 for i, a in self.asm.items())
+
+    def _tender_kit(self, nid):
+        """A stowed tender kit the guard is allowed to cycle (deploy -> repair -> repack)."""
+        if self.tender_parts_t < self.cfg['tender_parts_min_t'] or not self.allow_deploy or self.hold:
+            return None
+        return next((k for k in self.kits.values() if k['node'] == nid and _is_tender(k.get('label'))), None)
+
+    def _damaged(self, nid):
+        return [i for i, a in self.asm.items() if a.get('node_id') == nid and self._exposed(a)
+                and not _is_tender(a.get('label')) and i not in self.want and self.health[i]['unknown'] == 0
+                and self.health[i]['h'] is not None
+                and self.cfg['wreck_health'] < self.health[i]['h'] < self.cfg['repair_below']]
+
+    # ---- one tick
+    def step(self, obs):
+        c, tick, out, batches = self.cfg, obs['tick'], [], []
+        log = lambda action, rule, asset=None, **inputs: out.append(
+            {'tick': tick, 'asset': asset, 'action': action, 'rule': rule, 'inputs': inputs})
+        rollback = self.tick is not None and (tick < self.tick or (
+            obs.get('epoch') is not None and self.epoch is not None and obs['epoch'] != self.epoch))
+        if rollback:                                          # R10
+            redo = [i for i, w in self.want.items() if w['tick'] >= self.tick - c['restow_window']]
+            log('rollback', 'R10', was_tick=self.tick, now_tick=tick, was_epoch=self.epoch, epoch=obs.get('epoch'),
+                restow=redo)
+            for i in redo:
+                self.want[i].update(tick=tick, done=False, rules=sorted(set(self.want[i]['rules'] + ['R10'])))
+            self.pending, self.pulse_tick, self.queued = {}, None, {}
+            for h in self.health.values():
+                h['hist'].clear()
+            for n in self.node.values():
+                n['debris'] = None
+            for k in self.kits.values():
+                k['stow_tick'] = tick if k['stow_tick'] is not None else None
+        if self.start_tick is None or rollback:
+            self.start_tick = tick
+        self.tick, self.epoch = tick, obs.get('epoch', self.epoch)
+
+        # pulse: health is recorded only when the pulse carries it
+        fresh = obs.get('assemblies') is not None and obs.get('pulse_tick') is not None \
+            and (self.pulse_tick is None or obs['pulse_tick'] > self.pulse_tick)
+        if fresh:
+            self.pulse_tick = obs['pulse_tick']
+            self.asm = {a['assembly_id']: a for a in obs['assemblies'] if a.get('assembly_id')}
+            for i, a in self.asm.items():
+                h = self.health.setdefault(i, {'h': None, 'tick': None, 'hist': deque(maxlen=16), 'unknown': 0})
+                if isinstance(a.get('health'), (int, float)):
+                    h.update(h=float(a['health']), tick=self.pulse_tick, unknown=0)
+                    h['hist'].append((self.pulse_tick, float(a['health'])))
+                else:
+                    h['unknown'] += 1
+                if self._exposed(a):
+                    self.seen.setdefault(i, self.pulse_tick)
+                    self._landed(a.get('label'))
+        stale = tick - (self.pulse_tick if self.pulse_tick is not None else self.start_tick)
+
+        # node reads: R1-R4, and R9 from the macro prices
+        watched = {a['node_id'] for a in self.asm.values() if self._exposed(a)} | {k['node'] for k in self.kits.values()}
+        node_rules = {}
+        for nid in watched:
+            n, read = self._node(nid), (obs.get('nodes') or {}).get(nid)
+            rules = []
+            if read:
+                risk, debris = read.get('risk'), read.get('debris')
+                if risk is not None:
+                    n['risks'].append(risk)
+                if debris is not None:
+                    if n['debris'] is not None and debris - n['debris'] >= c['debris_jump_t']:
+                        rules.append('R1')
+                    if debris > c['debris_max_t']:
+                        rules.append('R3')
+                    n['debris'] = debris
+                ids = {_impact_id(e) for e in obs.get('impacts') or [] if _impact_at(e, nid)}
+                if n['impacts'] is not None and ids - n['impacts']:
+                    rules.append('R2')
+                n['impacts'] = ids if n['impacts'] is None else n['impacts'] | ids
+            med = self._median_risk(nid)
+            if med is not None and med > c['risk_median_max']:
+                rules.append('R4')
+            if rules:
+                n['trigger_tick'] = tick
+            node_rules[nid] = rules
+        for sec, floor in c['price_min'].items():
+            p = (obs.get('prices') or {}).get(sec)
+            self.low_price[sec] = self.low_price[sec] + 1 if (p is not None and p < floor) else 0
+
+        self._receipts(obs.get('receipts') or [], log)
+        for key, p in list(self.pending.items()):             # a send this old was superseded by its resend
+            if p['kind'] != 'deploy_kit' and tick - p['tick'] > 3 * c['receipt_ticks']:
+                del self.pending[key]
+
+        # a queued deploy must not land in a node that has just triggered
+        for cmd, q in list(self.queued.items()):
+            sec = sector_of(q.get('label'))
+            why = node_rules.get(q['node']) or (['R9'] if sec and self.low_price[sec] >= c['price_ticks'] else [])
+            if why:
+                key = self._key('cancel')
+                batches.append((key, [{'kind': 'cancel_queued_command', 'command_id': cmd}]))
+                log('cancel', why[0], q['kit_id'], command_id=cmd, node=q['node'], rules=why, key=key,
+                    execute_tick=q.get('execute_tick'))
+                del self.queued[cmd]
+                if q['kit_id'] in self.kits:
+                    self.kits[q['kit_id']]['stow_tick'] = tick
+
+        # our own wrecks are scrapped at once, lifters included: a wreck shatters into debris
+        self.wrecks = set()
+        for i, a in self.asm.items():
+            h, node = self.health[i], str(a.get('node_id') or '')
+            if node and not node.startswith('earth') and not a.get('in_transit') and h['unknown'] == 0 \
+                    and h['h'] is not None and h['h'] <= c['wreck_health']:
+                self.wrecks.add(i)
+                self.want.pop(i, None)
+                if not self._waiting('scrap_assembly', i):
+                    key = self._key('scrap')
+                    self.pending[key] = {'kind': 'scrap_assembly', 'ids': [i], 'tick': tick}
+                    batches.append((key, [{'kind': 'scrap_assembly', 'assembly_id': i}]))
+                    log('scrap', 'W1', i, label=a.get('label'), node=node, health=h['h'], key=key)
+
+        # per-asset rules -> the stows we want
+        for i, a in self.asm.items():
+            if not self._exposed(a) or i in self.wrecks:
+                continue
+            h, nid, label = self.health[i], a['node_id'], a.get('label')
+            is_tender = _is_tender(label)
+            tender = not is_tender and (self._tender_at(nid) or self._tender_kit(nid) is not None)
+            rules = list(node_rules.get(nid, []))
+            known = h['unknown'] == 0 and h['h'] is not None
+            if known and h['h'] < (c['health_min_tender'] if tender else c['health_min']):
+                rules.append('R6' if tender else 'R5')
+            old = [(t, v) for t, v in h['hist'] if t <= h['hist'][-1][0] - c['slope_ticks']] if h['hist'] else []
+            if old and (h['hist'][-1][1] - old[-1][1]) / (h['hist'][-1][0] - old[-1][0]) <= c['slope_max']:
+                rules.append('R7')
+            bucket = a.get('health_bucket')
+            if h['unknown'] >= c['unknown_ticks'] or stale >= c['stale_ticks'] or (bucket and bucket != 'nominal'):
+                rules.append('R8')
+            sec = sector_of(label)
+            if sec and self.low_price[sec] >= c['price_ticks']:
+                rules.append('R9')
+            dep = self.deployed.get(label)
+            if dep and known and tick - dep['tick'] >= c['receipt_ticks']:
+                if h['h'] < c['deploy_health_after_repair'] and tender:
+                    rules.append('D4')
+                del self.deployed[label]
+            if is_tender and (not self._damaged(nid) or tick - self.seen.get(i, tick) >= c['tender_cycle_ticks']):
+                rules.append('E4')                             # the tender is out only while it repairs
+            if [r for r in rules if r != 'E4']:
+                self._node(nid)['trigger_tick'] = tick
+            if rules and i not in self.want:
+                self.want[i] = {'tick': tick, 'rules': rules, 'label': label, 'node': nid, 'health': h['h'], 'done': False}
+                log('stow', rules[0], i, label=label, node=nid, rules=rules, health=h['h'], health_known=known,
+                    debris_t=self._node(nid)['debris'], median_risk=self._median_risk(nid), stale_ticks=stale)
+            elif known and not is_tender and self._tender_at(nid) and h['h'] < c['repair_below'] \
+                    and i not in self.want and not self._waiting('repair_assembly', i):
+                key = self._key('repair')
+                self.pending[key] = {'kind': 'repair_assembly', 'ids': [i], 'tick': tick}
+                batches.append((key, [{'kind': 'repair_assembly', 'assembly_id': i}]))
+                log('repair', 'R6', i, label=label, node=nid, health=h['h'], key=key)
+
+        # E1/E2: every wanted stow still exposed goes out in ONE batch, first; resend after 2 ticks with no OK receipt
+        stows, ids = [], []
+        for i, w in list(self.want.items()):
+            if tick - w['tick'] > c['restow_window'] and w['done']:
+                del self.want[i]
+                continue
+            a = self.asm.get(i)
+            if fresh and (a is None or not self._exposed(a)):
+                if not w['done']:
+                    w['done'] = True
+                    log('stow_confirmed', w['rules'][0], i, label=w['label'], by='gone from the pulse')
+                continue
+            if w['done'] and not (a and self._exposed(a)):
+                continue
+            if w['done'] and tick - w.get('done_tick', tick) < c['receipt_ticks']:
+                continue                                       # the pulse may lag the OK receipt by a tick
+            if w['done']:                                      # it is back in the pulse inside the window: stow again
+                w['done'] = False
+                log('restow', 'R10', i, label=w['label'], node=w['node'])
+            if self._waiting('repack_assembly', i):
+                continue
+            h = self.health.get(i, {}).get('h')
+            if h is not None and h < c['repack_floor']:        # E3
+                log('ALERT', 'E3', i, label=w['label'], node=w['node'], health=h,
+                    note='below the 0.50 repack floor: repair needs a tender; post tick and asset on issue #5')
+                if self._tender_at(w['node']) and not self._waiting('repair_assembly', i):
+                    key = self._key('repair')
+                    self.pending[key] = {'kind': 'repair_assembly', 'ids': [i], 'tick': tick}
+                    batches.append((key, [{'kind': 'repair_assembly', 'assembly_id': i}]))
+            ids.append(i)
+            stows.append({'kind': 'repack_assembly', 'assembly_id': i})
+        if stows:
+            key = self._key('stow')
+            self.pending[key] = {'kind': 'repack_assembly', 'ids': ids, 'tick': tick}
+            batches.insert(0, (key, stows))
+            log('send_stow', 'E2', None, key=key, assets=ids)
+
+        batches += self._deploys(node_rules, log)
+        return batches, out
+
+    def _waiting(self, kind, asset):
+        return any(p['kind'] == kind and asset in p['ids'] and self.tick - p['tick'] < self.cfg['receipt_ticks']
+                   for p in self.pending.values())
+
+    def _receipts(self, receipts, log):
+        """Receipts carry no idempotency key: match by the asset id or label in the summary, oldest send first."""
+        for r in receipts:
+            text = str(r.get('summary') or '')
+            for key, p in sorted(self.pending.items(), key=lambda kv: kv[1]['tick']):
+                names = [n for i in p['ids'] for n in (i, (self.want.get(i) or {}).get('label'), p.get('label')) if n]
+                hit = [i for i in p['ids'] if any(n in text for n in (i, (self.want.get(i) or {}).get('label')) if n)]
+                if not hit and not any(n in text for n in names):
+                    continue
+                for i in hit or p['ids']:
+                    log('receipt', 'E1', i, key=key, kind=p['kind'], ok=bool(r.get('ok')), summary=text[:160])
+                    if p['kind'] == 'repack_assembly' and r.get('ok') and i in self.want:
+                        w = self.want[i]
+                        w.update(done=True, done_tick=self.tick)
+                        kit = r.get('created_id')
+                        if isinstance(kit, str) and kit.startswith('kit-'):
+                            self.kits[kit] = {'kit_id': kit, 'node': w['node'], 'label': w['label'], 'health': w['health'],
+                                              'site': SITE_FOR.get(sector_of(w['label'])), 'stow_tick': self.tick}
+                    p['ids'] = [x for x in p['ids'] if x != i]
+                if p['kind'] == 'deploy_kit':
+                    if r.get('command_id'):                    # deferred to the next uplink pass: still cancellable
+                        self.queued[r['command_id']] = {'kit_id': p['kit_id'], 'label': p['label'],
+                                                        'node': r.get('target_node') or self.kits[p['kit_id']]['node'],
+                                                        'execute_tick': r.get('execute_tick')}
+                    elif r.get('ok'):
+                        self._landed(p['label'], p['kit_id'])
+                    p['ids'] = []
+                if not p['ids']:
+                    del self.pending[key]
+                break
+
+    def _landed(self, label, kit_id=None):
+        """A deploy is done when its receipt is OK or its label shows up in the pulse."""
+        for cmd, q in list(self.queued.items()):
+            if q['label'] == label:
+                kit_id = kit_id or q['kit_id']
+                del self.queued[cmd]
+        for key, p in list(self.pending.items()):
+            if p['kind'] == 'deploy_kit' and p['label'] == label:
+                kit_id = kit_id or p['kit_id']
+                del self.pending[key]
+        if kit_id and kit_id in self.kits:
+            del self.kits[kit_id]
+            self.deployed[label] = {'tick': self.tick, 'kit_id': kit_id}
+
+    def _busy(self, kit_id):
+        return any(p['kind'] == 'deploy_kit' and p['kit_id'] == kit_id for p in self.pending.values()) \
+            or any(q['kit_id'] == kit_id for q in self.queued.values())
+
+    def _tender_cycle(self, k, node_rules, log):
+        """E4: deploy the tender and repair in one batch; the E4 stow rule packs it again."""
+        nid, label = k['node'], k.get('label') or k['kit_id']
+        hurt = self._damaged(nid)
+        since = self.tick - (k['stow_tick'] if k['stow_tick'] is not None else self.start_tick)
+        if not hurt or node_rules.get(nid) or self._tender_kit(nid) is None or not k.get('site') \
+                or (k['stow_tick'] is not None and since < self.cfg['receipt_ticks']):
+            return []
+        key = self._key('tender')
+        self.pending[key] = {'kind': 'deploy_kit', 'ids': [k['kit_id']], 'tick': self.tick, 'kit_id': k['kit_id'],
+                             'label': label}
+        log('tender_cycle', 'E4', k['kit_id'], node=nid, label=label, repair=hurt, key=key)
+        return [(key, [{'kind': 'deploy_kit', 'kit_id': k['kit_id'], 'label': label},
+                       {'kind': 'bind_site_autonomy', 'assembly_id': label, 'program_id': k['site']}]
+                 + [{'kind': 'repair_assembly', 'assembly_id': i} for i in hurt])]
+
+    def _deploys(self, node_rules, log):
+        c, tick, batches = self.cfg, self.tick, []
+        for kit_id, k in list(self.kits.items()):
+            if self._busy(kit_id):
+                continue
+            if _is_tender(k.get('label')):
+                batches += self._tender_cycle(k, node_rules, log)
+                continue
+            nid, why = k['node'], []
+            if not self.allow_deploy:
+                why.append('--allow-deploy not set')
+            if self.hold:
+                why.append('team spend HOLD is on')
+            last = self._node(nid)['trigger_tick']
+            sec = sector_of(k.get('label'))
+            quiet = tick - max(last if last is not None else self.start_tick, self.start_tick)
+            if node_rules.get(nid) or quiet < c['deploy_quiet_ticks'] or (sec and self.low_price[sec] > 0):
+                why.append(f'D1 quiet {quiet}/{c["deploy_quiet_ticks"]} ticks')
+            med, debris = self._median_risk(nid), self._node(nid)['debris']
+            if debris is None or med is None or len(self._node(nid)['risks']) < c['risk_reads'] \
+                    or debris > c['deploy_debris_max_t'] or med > c['deploy_risk_median_max']:
+                why.append(f'D2 debris {debris} t, median risk {med}')
+            since = tick - (k['stow_tick'] if k['stow_tick'] is not None else self.start_tick)
+            if since < c['deploy_dwell_ticks']:
+                why.append(f'D3 dwell {since}/{c["deploy_dwell_ticks"]} ticks')
+            if not self._tender_at(nid) and (k.get('health') is None or k['health'] < c['deploy_kit_health']):
+                why.append(f'D4 kit health at stow {k.get("health")} < {c["deploy_kit_health"]} and no tender')
+            in_pass = any(a.get('node_id') == nid and a.get('link_tier') == 'high_gain_pass' for a in self.asm.values())
+            if not in_pass and not self.skip_pass_check:
+                why.append('D5 no own asset at the node reports high_gain_pass')
+            if not k.get('site'):
+                why.append('D6 no site program known for this bus')
+            if why:
+                if self.blocked.get(kit_id) != [w.split(' ')[0] for w in why]:
+                    self.blocked[kit_id] = [w.split(' ')[0] for w in why]
+                    log('deploy_blocked', why[0].split(' ')[0], kit_id, node=nid, reasons=why)
+                continue
+            label, key = k.get('label') or kit_id, self._key('deploy')
+            self.pending[key] = {'kind': 'deploy_kit', 'ids': [kit_id], 'tick': tick, 'kit_id': kit_id, 'label': label}
+            self.blocked.pop(kit_id, None)
+            batches.append((key, [{'kind': 'deploy_kit', 'kit_id': kit_id, 'label': label},
+                                  {'kind': 'bind_site_autonomy', 'assembly_id': label, 'program_id': k['site']},
+                                  {'kind': 'repair_assembly', 'assembly_id': label}]))
+            log('deploy', 'D1-D6', kit_id, node=nid, label=label, site=k['site'], key=key, kit_health=k.get('health'),
+                debris_t=debris, median_risk=med)
+        return batches
+
+
+class Feed:
+    """Turns the three free reads into one obs per loop."""
+
+    def __init__(self, io):
+        self.io, self.last_seq = io, 0
+
+    def read(self):
+        s = self.io.get('/v1/company/stream', {'after_seq': self.last_seq, 'limit': 1000})
+        if (s.get('latest_seq') or 0) < self.last_seq:          # the stream restarted: read it from the start
+            self.last_seq = 0
+            s = self.io.get('/v1/company/stream', {'after_seq': 0, 'limit': 1000})
+        packets = s.get('packets') or []
+        self.last_seq = max([self.last_seq] + [p['seq'] for p in packets if isinstance(p.get('seq'), int)])
+        pulses = [p for p in packets if p.get('kind') == 'telemetry_pulse']
+        cat = self.io.get('/v1/catalog')
+        nodes = cat.get('nodes') or []
+        nodes = nodes.values() if isinstance(nodes, dict) else nodes
+        sectors = (cat.get('macro_economy') or {}).get('sectors') or {}
+        price = lambda sid: (sectors.get(sid) or {}).get('clearing_price_usd')
+        return {'tick': s.get('current_tick', cat.get('tick')), 'epoch': s.get('stream_epoch'),
+                'pulse_tick': pulses[-1].get('tick') if pulses else None,
+                'assemblies': (pulses[-1].get('data') or {}).get('assemblies') or [] if pulses else None,
+                'receipts': [dict(p.get('data') or {}, tick=p.get('tick')) for p in packets
+                             if p.get('kind') in ('action_receipt', 'command_queued')],
+                'nodes': {n['id']: {'risk': n.get('collision_risk_pct'), 'debris': n.get('orbital_debris_t')} for n in nodes},
+                'impacts': cat.get('recent_impacts') or [],
+                'prices': {'beam': price('beamed_energy'), 'compute': price('orbital_compute')}}
+
+
+def run_once(guard, feed, io, write):
+    batches, decisions = guard.step(feed.read())
+    for d in decisions:
+        write(d)
+    for key, actions in batches:
+        io.send(key, actions, wrecks=guard.wrecks)
+    return decisions
+
+
+def _lock(path):
+    import fcntl
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    f = open(path, 'a+')
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.seek(0)
+        sys.exit(f'guard_v2: another guard holds {path} ({f.read().strip()}); only one instance may run')
+    return f
+
+
+def parse_kit(text):
+    kit_id, node, site, health, *label = text.split(':')
+    return {'kit_id': kit_id, 'node': node, 'site': site or None, 'health': float(health) if health else None,
+            'label': label[0] if label else kit_id}
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--dry', action='store_true', help='decide and log, send nothing')
+    p.add_argument('--operator', help='who is running it (required when not --dry; post it on issue #5)')
+    p.add_argument('--allow-deploy', action='store_true', help='allow deploy_kit + bind (needs Leo\'s OK; never under HOLD)')
+    p.add_argument('--kit', action='append', default=[], metavar='KIT:NODE:SITE:HEALTH[:LABEL]',
+                   help='a stowed kit the guard may redeploy, e.g. kit-38028:leo_return:compute_site_v2:0.65:compute-lt2')
+    p.add_argument('--tender-parts-t', type=float, default=0.0, help='structural_parts at the tender node (not visible for free)')
+    p.add_argument('--skip-pass-check', action='store_true', help='waive D5 (the server queues the batch for the next pass)')
+    p.add_argument('--every', type=float, default=2.5, help='seconds between reads (1 tick = 2.5 s)')
+    p.add_argument('--log', default=LOG_PATH)
+    a = p.parse_args(argv)
+    if not a.dry and not a.operator:
+        p.error('--operator NAME is required when not --dry')
+    import spacerace
+    from spacerace.client import Client
+    lock = _lock(LOCK_PATH)
+    lock.truncate(0)
+    lock.write(f'pid {os.getpid()} operator {a.operator or "dry-run"} since {time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}\n')
+    lock.flush()
+    client = Client()
+    io = Io(lambda method, path, params=None, json=None: client.request(method, path, params=params, json=json),
+            allow_deploy=a.allow_deploy, dry=a.dry)
+    guard = Guard(allow_deploy=a.allow_deploy, hold=spacerace.HOLD, kits=[parse_kit(k) for k in a.kit],
+                  tender_parts_t=a.tender_parts_t, skip_pass_check=a.skip_pass_check, nonce=f'{int(time.time()):x}-')
+    os.makedirs(os.path.dirname(os.path.abspath(a.log)), exist_ok=True)
+
+    def write(d):
+        line = json.dumps(dict(d, kind='guard', dry=a.dry, operator=a.operator), sort_keys=True)
+        print(line, flush=True)
+        with open(a.log, 'a') as f:
+            f.write(line + '\n')
+
+    print(f'guard_v2: dry={a.dry} allow_deploy={a.allow_deploy} hold={spacerace.HOLD} kits={list(guard.kits)}', flush=True)
+    feed, errors = Feed(io), 0
+    while True:
+        try:
+            run_once(guard, feed, io, write)
+            errors = 0
+        except PermissionError:
+            raise
+        except Exception as e:
+            errors += 1
+            print(f'guard_v2 error {errors}/5: {type(e).__name__}: {str(e)[:160]}', file=sys.stderr, flush=True)
+            if errors >= 5:
+                write({'tick': guard.tick, 'asset': None, 'action': 'ALERT', 'rule': 'exit',
+                       'inputs': {'note': 'guard exiting after 5 consecutive errors: assets are UNGUARDED'}})
+                sys.exit(2)
+        time.sleep(a.every)
+
+
+if __name__ == '__main__':
+    main()
