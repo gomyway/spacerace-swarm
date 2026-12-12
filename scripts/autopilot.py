@@ -300,6 +300,9 @@ def act(decision, state, auto_paid):
             return 'proposal (beam approval has no edge-* site_id)'
         mission = [cmd + ['--site', 'beam_site_v1b', '--site-id', site_id] for cmd in mission]
     state['last_paid'] = decision['tick']  # set before running: a crash mid-mission must not retry it next poll
+    # G1: an approved spend lowers NEV at once (cash out, kit on the pad is not off-Earth value). Lower the peak by it,
+    # so our own mission does not trip 'defend'; the peak rises again when the asset counts in orbit.
+    state['peak'] = state.get('peak', 0.0) - c.get('spend_usd', c['cash_usd'])
     save_state(state)
     for cmd in mission:
         try:
