@@ -419,11 +419,16 @@ _STATIC = {}
 
 
 def _static_checks(site):
-    """The ascent twin and the site-program stand records depend only on files in this repo: compute once."""
-    if site not in _STATIC:
+    """The ascent twin and the site-program stand records depend only on files in this repo: compute once per
+    version of docs/qualification.json, so a new stand row shows without a restart."""
+    try:
+        stamp = os.path.getmtime(os.path.join(ROOT, 'docs', 'qualification.json'))
+    except OSError:
+        stamp = None
+    if (site, stamp) not in _STATIC:
         import preflight
-        _STATIC[site] = preflight.check_ascent() + preflight.check_site(site)
-    return _STATIC[site]
+        _STATIC[(site, stamp)] = preflight.check_ascent() + preflight.check_site(site)
+    return _STATIC[(site, stamp)]
 
 
 def load_fixture(col, path, catalog=None, whoami=None):
