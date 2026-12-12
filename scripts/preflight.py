@@ -22,7 +22,8 @@ QUIET_TICKS = 20             # no recent_impacts at the destination for this man
 RISK_READS = 10              # live reads for the median (one per tick); 1 when a catalog file is given
 MAX_PLANE_CHANGE_DEG = 3.0   # starter lifter has ~0.8 km/s spare in orbit
 CASH_RESERVE_USD = 1_500_000
-COST_USD = {'compute': 470_000, 'tender': 291_000  # tender-kit-2 + cargo already bought (tick 2514); lifter-2 ~$181k + fuel ~$110k,
+# tender: kit-38659 + cargo already bought; what is left is lifter-2 (~$181k) + fuel (~$110k).
+COST_USD = {'compute': 470_000, 'tender': 291_000,
             'beam': 190_000}   # beam: kit only (bp-39495, 13.45 t); it flies on the already-paid zerog-lifter-1 and fuel
 TWIN_SEEDS = 20
 FAIRING_MAX_Q_KPA = 54.0
