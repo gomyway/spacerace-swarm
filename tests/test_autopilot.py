@@ -113,7 +113,7 @@ class AutopilotTest(unittest.TestCase):
             self.assertTrue(all(n['stance'] == 'stow' for n in policy['nodes'].values()))
 
     def test_too_late_to_pay_back(self):
-        _, d = run(snap(), [LIFTER, TENDER], score_tick=3600 + 2000)
+        _, d = run(snap(tick=8300), [LIFTER, TENDER])  # past the 16:45 PT launch cutoff
         self.assertEqual(d['action'], 'hold')
 
     def test_median_and_debris_jump_close_the_window(self):
@@ -224,7 +224,7 @@ class AutopilotTest(unittest.TestCase):
                 mock.patch.object(ap.subprocess, 'run', fake_run), mock.patch.object(spacerace, 'HOLD', False), \
                 mock.patch.object(ap, 'STOP', '/nonexistent/STOP'):
             for d in (leo(snap(), state, g={}), leo(snap(), state, stopped=True), leo(snap(risk=60.0), state),
-                      leo(snap(cash=0.7e6), state), leo(snap(tick=8000), state),
+                      leo(snap(cash=0.7e6), state), leo(snap(tick=8300), state),
                       leo(snap(), {'fired': {'beamed_energy': {'tick': 1, 'result': 'running'}}})):
                 self.assertIsNone(d['choice'], d['leo_rule'])
             d = leo(snap(), state)
