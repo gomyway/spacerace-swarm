@@ -1,8 +1,10 @@
 def step_site(telem, mem):
     # beam_site_v1b: lean site program for the transmitter-only bus (2 SPT + 2 radiators + 1 solar_array, 13.45 t).
     # Style of compute_site_v1e (the one program proven on the real stand): straight-line, each field read once.
-    # Dodge first and cheaply: a flagged conjunction, or risk above the LEO background band (the guard stows there).
-    evade = telem.get('in_conjunction', False) or telem.get('collision_risk_pct', 0.0) > 45.0
+    # Dodge first and cheaply: a flagged conjunction, risk above the LEO background band, or a debris field (> 4 t,
+    # the launch-window and guard R3 limit: a real kessler stand sat at 38-45 % risk with 16-19 t and was hit twice).
+    # One line on purpose: a continuation line is charged again by the op counter.
+    evade = telem.get('in_conjunction', False) or telem.get('collision_risk_pct', 0.0) > 45.0 or telem.get('orbital_debris_t', 0.0) > 4.0
     b = telem.get('battery_pct', 100.0)
     if b > 1.5:
         b = b / 100.0
