@@ -26,3 +26,11 @@ It reads only the free endpoints (stream, whoami, leaderboard, market, catalog).
 
 Alan's conservative guard (issue #5): stows on R1-R10, redeploys only with `--allow-deploy` and never under HOLD. It reads
 the free stream and catalog only and refuses every other endpoint and action kind. Decisions: `data/guard/log.jsonl`.
+
+## Tender mission (dry run by default)
+
+    python3 scripts/tender_mission.py                 # prints every batch for the tender on a second lifter; sends nothing
+
+`--execute --ok` flies it step by step (preflight gate, fuel + bind, launch, wait for arrival, scrap the lifter), each
+step gated on its receipts from the free stream. It refuses while `spacerace.HOLD` is on, and it never deploys: the
+tender stays a stowed kit until `guard_v2.py --allow-deploy` (Leo's OK).
