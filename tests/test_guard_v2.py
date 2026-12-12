@@ -1,0 +1,274 @@
+"""scripts/guard_v2.py, offline: every stow trigger, unknown health, retries, rollback, the deploy gate, the allowlists."""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts'))
+import guard_v2 as g  # noqa: E402
+
+NODE = 'leo_return'
+
+
+def asm(i='asm-1', label='beam-1', health=0.95, node=NODE, **kw):
+    a = {'assembly_id': i, 'label': label, 'node_id': node, 'in_transit': False, 'link_tier': 'high_gain_pass', **kw}
+    if health is not None:
+        a['health'] = health
+    return a
+
+
+def obs(tick, assemblies=None, risk=30.0, debris=1.0, impacts=(), beam=360.0, compute=250.0, receipts=(), epoch=7,
+        pulse=True):
+    return {'tick': tick, 'epoch': epoch, 'pulse_tick': tick if pulse else None,
+            'assemblies': ([asm()] if assemblies is None else assemblies) if pulse else None,
+            'receipts': list(receipts), 'nodes': {NODE: {'risk': risk, 'debris': debris}}, 'impacts': list(impacts),
+            'prices': {'beam': beam, 'compute': compute}}
+
+
+def play(guard, seq):
+    """Step through the obs list; return (all batches, all decisions)."""
+    batches, decisions = [], []
+    for o in seq:
+        b, d = guard.step(o)
+        batches += b
+        decisions += d
+    return batches, decisions
+
+
+def stows(decisions):
+    return [(d['tick'], d['rule']) for d in decisions if d['action'] == 'stow']
+
+
+def kinds(batches):
+    return [[a['kind'] for a in actions] for _, actions in batches]
+
+
+QUIET = [obs(t) for t in range(100, 112)]
+
+
+class StowRules(unittest.TestCase):
+    def one(self, seq, guard=None):
+        guard = guard or g.Guard()
+        batches, decisions = play(guard, QUIET + seq)
+        return batches, decisions, stows(decisions)
+
+    def test_normal_flicker_never_stows(self):
+        risks = [23, 45, 31, 44, 27, 38, 45, 24, 40, 33]
+        seq = [obs(112 + k, risk=risks[k % 10], debris=[0.0, 0.4, 0.8, 1.2, 1.6, 2.0, 2.4, 2.8, 3.0, 2.6][k % 10])
+               for k in range(60)]
+        batches, _, fired = self.one(seq)
+        self.assertEqual((fired, batches), ([], []))
+
+    def test_each_rule_fires_alone(self):
+        fall = [0.95 - 0.012 * k for k in range(1, 4)]          # -0.036 over 5 ticks = -0.0072 per tick
+        cases = {
+            'R1': [obs(112, debris=1.6)],
+            'R2': [obs(112, impacts=[{'id': 'imp-9', 'node_id': NODE, 'kind': 'shatter'}])],
+            'R3': [obs(112 + k, debris=1.0 + 0.4 * (k + 1)) for k in range(8)],   # creeps to 4.2 t, no jump
+            'R4': [obs(112 + k, risk=60.0) for k in range(6)],
+            'R5': [obs(112, [asm(health=0.795)])],
+            'R7': [obs(112 + k, [asm(health=h)]) for k, h in enumerate(fall)],
+            'R8': [obs(112 + k, [asm(health=None, health_bucket='nominal')]) for k in range(3)],
+            'R9': [obs(112 + k, beam=240.0) for k in range(10)],
+        }
+        for rule, seq in cases.items():
+            with self.subTest(rule=rule):
+                batches, _, fired = self.one(seq)
+                self.assertEqual(fired, [(seq[-1]['tick'], rule)])
+                self.assertEqual(kinds(batches), [['repack_assembly']])      # sent the same tick, nothing else
+
+    def test_r2_ignores_impacts_elsewhere_and_ones_already_there(self):
+        old = [{'id': 'imp-1', 'node_id': NODE}]
+        guard = g.Guard()
+        _, decisions = play(guard, [obs(t, impacts=old) for t in range(100, 105)]
+                            + [obs(105, impacts=old + [{'id': 'imp-2', 'node_id': 'sso_polar'}])])
+        self.assertEqual(stows(decisions), [])
+
+    def test_r6_with_a_tender_repairs_first_and_stows_lower(self):
+        tender = asm('asm-t', 'tender-1', 1.0)
+        guard = g.Guard(tender_parts_t=1.0)
+        seq = [obs(100 + k, [asm(health=0.78), tender]) for k in range(4)]
+        seq += [obs(104 + k, [asm(health=0.776 - 0.004 * k), tender]) for k in range(8)]
+        batches, decisions = play(guard, seq)
+        beam = [(d['tick'], d['rule']) for d in decisions if d['action'] == 'stow' and d['asset'] == 'asm-1']
+        self.assertEqual(beam, [(111, 'R6')])                                 # 0.748 < 0.75; 0.78 alone would be R5
+        self.assertIn(['repair_assembly'], kinds(batches))
+        self.assertEqual(stows(play(g.Guard(), [obs(100, [asm(health=0.78)])])[1]), [(100, 'R5')])
+
+    def test_r8_stale_pulse_and_bad_bucket(self):
+        _, _, fired = self.one([obs(112 + k, pulse=False) for k in range(5)])
+        self.assertEqual(fired, [(116, 'R8')])
+        _, _, fired = self.one([obs(112, [asm(health=None, health_bucket='degraded')])])
+        self.assertEqual(fired, [(112, 'R8')])
+
+    def test_missing_health_is_unknown_not_zero(self):
+        beacon = [asm(health=None, health_bucket='nominal')]
+        batches, decisions, fired = self.one([obs(112, beacon), obs(113, beacon), obs(114)])
+        self.assertEqual((fired, batches), ([], []))
+        self.assertEqual([d for d in decisions if d['action'] in ('scrap', 'ALERT')], [])
+
+    def test_lifters_earth_and_transit_are_left_alone(self):
+        fleet = [asm('asm-l', 'lifter-9', 0.3), asm('asm-e', 'beam-pad', 0.3, node='earth_woomera'),
+                 asm('asm-x', 'beam-fly', 0.3, in_transit=True)]
+        batches, _ = play(g.Guard(), [obs(t, fleet, risk=90.0, debris=30.0) for t in range(100, 112)])
+        self.assertEqual(batches, [])
+
+
+class Execution(unittest.TestCase):
+    def test_stow_is_retried_with_a_fresh_key_until_the_receipt_is_ok(self):
+        guard = g.Guard()
+        hurt = [asm(health=0.70)]
+        fail = {'tick': 104, 'ok': False, 'summary': 'repack refused for asm-1: busy'}
+        done = {'tick': 106, 'ok': True, 'summary': 'Repacked beam-1 (asm-1) into kit', 'created_id': 'kit-777'}
+        batches, decisions = play(guard, [obs(100, hurt), obs(101, hurt), obs(102, hurt), obs(103, hurt),
+                                          obs(104, hurt, receipts=[fail]), obs(105, hurt),
+                                          obs(106, hurt, receipts=[done]), obs(107, []), obs(108, [])])
+        keys = [k for k, actions in batches if actions[0]['kind'] == 'repack_assembly']
+        self.assertEqual(len(keys), 3)                         # ticks 100, 102 (no receipt), 104 (refused); OK at 106
+        self.assertEqual(len(set(keys)), 3)
+        self.assertEqual(guard.kits['kit-777']['health'], 0.70)
+        self.assertEqual(guard.kits['kit-777']['site'], 'beam_site_v1')
+
+    def test_rollback_sends_the_stow_again(self):
+        for rolled in (obs(95, [asm(health=0.70)]), obs(103, [asm(health=0.70)], epoch=8)):
+            guard = g.Guard()
+            done = {'tick': 101, 'ok': True, 'summary': 'Repacked asm-1', 'created_id': 'kit-1'}
+            first, _ = play(guard, [obs(100, [asm(health=0.70)]), obs(101, [], receipts=[done]), obs(102, [])])
+            again, decisions = play(guard, [rolled])
+            self.assertEqual(kinds(first), [['repack_assembly']])
+            self.assertEqual(kinds(again), [['repack_assembly']])
+            self.assertNotEqual(first[0][0], again[0][0])
+            self.assertIn('R10', [d['rule'] for d in decisions])
+
+    def test_wreck_is_scrapped_at_once_and_only_a_wreck(self):
+        guard = g.Guard()
+        fleet = [asm('asm-w', 'compute-sat-1', 0.04), asm('asm-l', 'lifter-2', 0.05),
+                 asm('asm-e', 'beam-pad', 0.01, node='earth_woomera'), asm()]
+        batches, decisions = play(guard, [obs(100, fleet)])
+        scrapped = sorted(a['assembly_id'] for _, acts in batches for a in acts if a['kind'] == 'scrap_assembly')
+        self.assertEqual(scrapped, ['asm-l', 'asm-w'])
+        self.assertEqual(guard.wrecks, {'asm-w', 'asm-l'})
+        sent = []
+        io = g.Io(lambda m, p, params=None, json=None: (sent.append(json), (200, {}))[1])
+        for key, acts in batches:
+            io.send(key, acts, wrecks=guard.wrecks)
+        self.assertEqual(len(sent), 2)
+        with self.assertRaises(PermissionError):
+            io.send('k', [{'kind': 'scrap_assembly', 'assembly_id': 'asm-1'}], wrecks=guard.wrecks)
+
+
+KIT = {'kit_id': 'kit-38028', 'node': NODE, 'site': 'compute_site_v2', 'health': 0.85, 'label': 'compute-lt2'}
+CALM = dict(risk=30.0, debris=1.0)
+
+
+class Deploy(unittest.TestCase):
+    def run_quiet(self, guard, ticks=31, fleet=None):
+        return play(guard, [obs(100 + k, fleet if fleet is not None else [asm()], **CALM) for k in range(ticks)])
+
+    def blocked(self, decisions):
+        return [r.split(' ')[0] for d in decisions if d['action'] == 'deploy_blocked' for r in d['inputs']['reasons']]
+
+    def test_deploy_is_off_without_the_flag_and_under_hold(self):
+        batches, decisions = self.run_quiet(g.Guard(kits=[KIT], hold=False))
+        self.assertEqual(batches, [])
+        self.assertIn('--allow-deploy', self.blocked(decisions))
+        batches, decisions = self.run_quiet(g.Guard(kits=[KIT], allow_deploy=True, hold=True))
+        self.assertEqual(batches, [])
+        self.assertIn('team', self.blocked(decisions))
+
+    def test_deploy_waits_for_quiet_dwell_and_kit_health(self):
+        early, decisions = self.run_quiet(g.Guard(kits=[KIT], allow_deploy=True, hold=False), ticks=30)
+        self.assertEqual(early, [])
+        self.assertTrue({'D1', 'D3'} <= set(self.blocked(decisions)))
+        weak, decisions = self.run_quiet(g.Guard(kits=[dict(KIT, health=0.79)], allow_deploy=True, hold=False))
+        self.assertEqual(weak, [])
+        self.assertIn('D4', self.blocked(decisions))
+        dark, decisions = self.run_quiet(g.Guard(kits=[KIT], allow_deploy=True, hold=False), fleet=[])
+        self.assertEqual(dark, [])
+        self.assertIn('D5', self.blocked(decisions))
+        noisy, _ = play(g.Guard(kits=[KIT], allow_deploy=True, hold=False),
+                        [obs(100 + k, risk=42.0, debris=1.0) for k in range(40)])   # median 42 > 40 (D2), under R4
+        self.assertEqual(noisy, [])
+
+    def test_deploy_bind_repair_go_out_as_one_batch(self):
+        guard = g.Guard(kits=[KIT], allow_deploy=True, hold=False)
+        batches, _ = self.run_quiet(guard)
+        self.assertEqual(kinds(batches), [['deploy_kit', 'bind_site_autonomy', 'repair_assembly']])
+        self.assertEqual(batches[0][1][1], {'kind': 'bind_site_autonomy', 'assembly_id': 'compute-lt2',
+                                            'program_id': 'compute_site_v2'})
+        more, _ = play(guard, [obs(131), obs(132)])
+        self.assertEqual(more, [])                             # not sent twice while the first is pending
+
+    def test_queued_deploy_is_cancelled_when_a_trigger_fires(self):
+        guard = g.Guard(kits=[KIT], allow_deploy=True, hold=False)
+        self.run_quiet(guard)
+        queued = {'tick': 131, 'ok': True, 'summary': 'deploy of compute-lt2 queued', 'command_id': 'cmd-0041',
+                  'target_node': NODE, 'queued_for_pass_tick': 134, 'execute_tick': 135}
+        calm, _ = play(guard, [obs(131, receipts=[queued]), obs(132)])
+        self.assertEqual(calm, [])
+        batches, decisions = play(guard, [obs(133, debris=1.7)])                # R1 before the uplink pass
+        cancel = [acts for _, acts in batches if acts[0]['kind'] == 'cancel_queued_command']
+        self.assertEqual(cancel, [[{'kind': 'cancel_queued_command', 'command_id': 'cmd-0041'}]])
+        self.assertEqual([d['rule'] for d in decisions if d['action'] == 'cancel'], ['R1'])
+        later = [a['kind'] for _, acts in play(guard, [obs(134), obs(135), obs(136)])[0] for a in acts]
+        self.assertNotIn('deploy_kit', later)                                   # the kit stays stowed (dwell restarts)
+
+    def test_tender_cycle_deploy_repair_repack(self):
+        tender_kit = {'kit_id': 'kit-38659', 'node': NODE, 'site': 'compute_site_v2', 'health': 1.0, 'label': 'tender-kit-2'}
+        guard = g.Guard(kits=[tender_kit], allow_deploy=True, hold=False, tender_parts_t=1.6)
+        batches, _ = play(guard, [obs(100), obs(101, [asm(health=0.85)])])
+        self.assertEqual(kinds(batches), [['deploy_kit', 'bind_site_autonomy', 'repair_assembly']])
+        self.assertEqual(batches[0][1][2], {'kind': 'repair_assembly', 'assembly_id': 'asm-1'})
+        up = asm('asm-t', 'tender-kit-2', 1.0)
+        batches, decisions = play(guard, [obs(102, [asm(health=0.85), up]), obs(103, [asm(health=0.95), up])])
+        self.assertEqual([(d['tick'], d['rule'], d['asset']) for d in decisions if d['action'] == 'stow'],
+                         [(103, 'E4', 'asm-t')])
+        self.assertEqual(kinds(batches)[-1], ['repack_assembly'])
+        off, _ = play(g.Guard(kits=[tender_kit], hold=False, tender_parts_t=1.6), [obs(100), obs(101, [asm(health=0.85)])])
+        self.assertEqual(off, [])                              # no --allow-deploy: the tender stays stowed
+
+
+class Allowlists(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.request = lambda m, p, params=None, json=None: (self.calls.append((m, p, json)), (200, {'ok': True}))[1]
+
+    def test_metered_paths_are_refused(self):
+        io = g.Io(self.request)
+        for path in ('/v1/company/telemetry', '/v1/company/state', '/v1/company/actions', '/v1/company/test-stand/autonomy'):
+            with self.assertRaises(PermissionError):
+                io.get(path)
+        self.assertEqual(self.calls, [])
+
+    def test_other_action_kinds_are_refused(self):
+        io = g.Io(self.request)
+        for kind in ('launch_transit', 'build_assembly', 'spot_trade', 'refuel_assembly', 'submit_rfp_bid', 'draw_credit',
+                     'deploy_kit', 'bind_site_autonomy', 'scrap_assembly'):
+            with self.assertRaises(PermissionError):
+                io.send('k', [{'kind': 'repack_assembly', 'assembly_id': 'asm-1'}, {'kind': kind, 'assembly_id': 'asm-1'}])
+        self.assertEqual(self.calls, [])
+        g.Io(self.request, allow_deploy=True).send('k', [{'kind': 'deploy_kit', 'kit_id': 'kit-1'}])
+        g.Io(self.request, dry=True).send('k', [{'kind': 'repack_assembly', 'assembly_id': 'asm-1'}])
+        self.assertEqual([(m, p) for m, p, _ in self.calls], [('POST', '/v1/company/actions')])
+
+    def test_one_loop_reads_free_paths_and_posts_only_the_stow(self):
+        bodies = {'/v1/company/stream': {'current_tick': 200, 'latest_seq': 9, 'packets': [
+                      {'seq': 9, 'tick': 200, 'kind': 'telemetry_pulse', 'data': {'assemblies': [asm(health=0.6)]}}]},
+                  '/v1/catalog': {'tick': 200, 'recent_impacts': [], 'nodes': [
+                      {'id': NODE, 'collision_risk_pct': 30.0, 'orbital_debris_t': 1.0}],
+                      'macro_economy': {'sectors': {'beamed_energy': {'clearing_price_usd': 360.0}}}}}
+
+        def request(method, path, params=None, json=None):
+            self.calls.append((method, path, json))
+            return 200, bodies.get(path, {'ok': True})
+
+        io, lines = g.Io(request), []
+        g.run_once(g.Guard(), g.Feed(io), io, lines.append)
+        self.assertEqual({p for m, p, _ in self.calls if m == 'GET'}, {'/v1/company/stream', '/v1/catalog'})
+        posts = [j for m, p, j in self.calls if m == 'POST']
+        self.assertEqual([p for m, p, _ in self.calls if m == 'POST'], ['/v1/company/actions'])
+        self.assertEqual(posts[0]['actions'], [{'kind': 'repack_assembly', 'assembly_id': 'asm-1'}])
+        self.assertEqual([(d['action'], d['rule']) for d in lines], [('stow', 'R5'), ('send_stow', 'E2')])
+
+
+if __name__ == '__main__':
+    unittest.main()

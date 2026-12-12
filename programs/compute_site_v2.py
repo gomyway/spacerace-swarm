@@ -1,5 +1,5 @@
 # compute_site_v2: v1 (flight-proven on compute-sat-1) hardened with the spacerace-swarm site design.
-# Kept from v1: dual coolant, auto_repair always (except in darkness while healthy), priority 1, evade on in_conjunction or risk > 5 %,
+# Kept from v1: dual coolant, auto_repair always (except in darkness while healthy), priority 1, evade on in_conjunction or risk > 45 % (was 5 %),
 #   battery_pct as % or 0-1 fraction, battery ladder when the power-budget fields are missing.
 # Added: v1e ullage-driven cryocooler (before any early return), None-safe reads (a VmError latches full power draw), SEL -> duty 0 + power cycle,
 #   flare / CME-imminent duty cap, stateless Loop-A/B leak isolation, power budget when fields exist,
@@ -8,6 +8,7 @@ T_SET = 332.0      # mean bus setpoint under the 335 K junction derate (PLAN ite
 KI = 0.01          # duty per K per tick; stable for plant gains up to ~200 K per unit duty
 MAX_DUTY = 1.0     # overclock to 1.5 is legal but has never flown: raise only after a stand run
 RESERVE = 0.30     # battery fraction kept through a night
+EVADE_RISK_PCT = 45.0  # above leo_return's 23-45 % background band; > 5 % meant evading forever at half duty
 LEAK_GAP = 10.0    # kPa: a loop this far below the other is leaking -> isolate onto the other
 
 
@@ -55,7 +56,7 @@ def step_site(telem, mem):
     seu = num(telem, 'edac_seu_count', 0.0)
     if seu >= 10.0 or (safe and seu >= 2.0):
         cmd['edac_scrub'] = True
-    evade = flag(telem, 'in_conjunction') or num(telem, 'collision_risk_pct', 0.0) > 5.0
+    evade = flag(telem, 'in_conjunction') or num(telem, 'collision_risk_pct', 0.0) > EVADE_RISK_PCT
     if evade:
         cmd['evade_conjunction'] = True
 

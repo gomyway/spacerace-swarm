@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import tempfile
 import unittest
 
 from spacerace import status_server as ss
@@ -64,14 +65,37 @@ class StatusServerTest(unittest.TestCase):
             poller.once(now)
         self.assertEqual(set(asked), FREE)
 
-    def test_risk_window_needs_50_unbroken_ticks(self):
+    def test_guard_log_is_tailed_once_and_only_complete_lines(self):
+        rows = [{'kind': 'guard', 'tick': 3200, 'asset': 'asm-1', 'action': 'stow', 'rule': 'R3', 'inputs': {'debris_t': 4.6}},
+                {'kind': 'guard', 'tick': 3201, 'asset': 'asm-1', 'action': 'ALERT', 'rule': 'E3', 'inputs': {'health': 0.41}},
+                {'kind': 'guard', 'tick': 3202, 'asset': None, 'action': 'send_stow', 'rule': 'E2', 'inputs': {}}]
+        col = ss.Collector(source='test')
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'log.jsonl')
+            third = json.dumps(rows[2])
+            with open(path, 'w') as f:
+                f.write(json.dumps(rows[0]) + '\n' + json.dumps(rows[1]) + '\n' + third[:20])
+            self.assertEqual(col.tail_guard(path), 2)
+            self.assertEqual(json.loads(call(col, 'GET', '/status')[1])['guard']['decisions'], rows[:2])
+            with open(path, 'a') as f:
+                f.write(third[20:] + '\n')
+            self.assertEqual((col.tail_guard(path), col.tail_guard(path)), (1, 0))
+        guard = json.loads(call(col, 'GET', '/status')[1])['guard']
+        self.assertEqual((guard['decisions'], guard['last_tick']), (rows, 3202))
+        self.assertEqual([json.loads(x) for x in call(col, 'GET', '/logs')[1].splitlines()], rows)
+        self.assertIn('ALERT', call(col, 'GET', '/')[1])
+
+    def test_launch_window_is_median_risk_debris_and_quiet_ticks(self):
         w = ss.RiskWindow()
-        for t in range(100, 160, 5):
-            w.add(t, 20.0, 1.0)
+        for k, risk in enumerate([30, 44, 60, 38, 41, 70, 35, 43, 39, 40]):      # median 41: two spikes do not close it
+            w.add(100 + k, float(risk), 1.0)
         self.assertTrue(w.passed())
-        w.add(160, 31.8, 2.6)                                  # the flicker seen live on 2026-12-12
-        w.add(165, 20.0, 1.0)
-        self.assertEqual((w.passed(), w.held_ticks()), (False, 0))
+        w.add(110, 40.0, 1.0, impact_ticks=[108])                                # an impact 2 ticks ago closes it
+        self.assertEqual((w.passed(), w.quiet_ticks()), (False, 2))
+        w.add(128, 40.0, 4.2, impact_ticks=[108])                                # quiet again, but debris over 4 t
+        self.assertFalse(w.passed())
+        w.add(129, 40.0, 3.0, impact_ticks=[108])
+        self.assertTrue(w.passed())
 
 
 if __name__ == '__main__':
