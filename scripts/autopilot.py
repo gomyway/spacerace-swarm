@@ -70,6 +70,9 @@ DEBRIS_JUMP_T = 3.0
 LIFTER_BOOK = 217_000         # est.: NEV - cash - kit flat ~$377k since tick 2746 (Q1, issue #5); 0 once disproved
 TENDER_LAUNCH = 291_000       # tender kit + cargo bought; lifter-2 + fuel left (issue #5, preflight.py)
 MIN_TICKS_LEFT = 2_500        # issue #5: a launch needs ~2,500 ticks to pay back before the score is read
+# Alan (15:29 PT): plan as if the simulation ends at 16:45 PT (tick ~8222). New launches are allowed until then;
+# this replaces the MIN_TICKS_LEFT payback rule for launches. Env SPACERACE_LAUNCH_CUTOFF_TICK overrides it.
+LAUNCH_CUTOFF_TICK = int(os.environ.get('SPACERACE_LAUNCH_CUTOFF_TICK', '8222'))
 ENDGAME = 500                 # stow everything this close to the score tick
 FLIGHT_NODES = {'leo_return'}  # fly.py / tender_mission.py fly only here until the freeflyer ascent twin passes
 ZERO_G_INPUTS = ('refined_rare', 'water_ice')
@@ -167,8 +170,8 @@ def leo_choice(snap, hist, state, grants_, score_tick, stopped):
             why.append(f'{LEO_NODE} impact in the last {preflight.QUIET_TICKS} ticks')
     if cash - spend < CASH_FLOOR:
         why.append(f'cash after ${cash - spend:,.0f} < floor')
-    if score_tick - tick < MIN_TICKS_LEFT:
-        why.append(f'{score_tick - tick} ticks to the score < {MIN_TICKS_LEFT}')
+    if tick >= LAUNCH_CUTOFF_TICK:
+        why.append(f'tick {tick} >= launch cutoff {LAUNCH_CUTOFF_TICK} (16:45 PT)')
     if LEO_NODE not in FLIGHT_NODES | set((grants_ or {}).get('flight_nodes', [])):
         why.append(f'no verified flight path to {LEO_NODE}')
     cooldown = grant.get('cooldown_ticks', COOLDOWN)
@@ -251,8 +254,8 @@ def decide(snap, hist, assets, state, score_tick=10_080, stopped=False, grants=N
             why.append(f"spend > {MAX_SPEND_FRAC:.0%} of cash")
         if mode != 'normal':
             why.append(f'mode {mode}' + (f' (drawdown {drawdown:.0%})' if mode == 'defend' else ''))
-        if left < MIN_TICKS_LEFT:
-            why.append(f'{left} ticks to the score < {MIN_TICKS_LEFT}')
+        if tick >= LAUNCH_CUTOFF_TICK:
+            why.append(f'tick {tick} >= launch cutoff {LAUNCH_CUTOFF_TICK} (16:45 PT)')
         node = o['name'].split(' to ')[-1].split(' ')[0]
         if not nodes.get(node, {}).get('window_open', False):
             why.append(f'{node} outside its window')
