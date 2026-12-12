@@ -43,7 +43,7 @@ WATCH_NODES = ('leo_return', 'leo_freeflyer')
 SECTORS = ('orbital_compute', 'beamed_energy')
 LOGGED_KINDS = ('action_receipt', 'event', 'command_queued')
 # Pending launches (issue #5, Leo 21:15Z): the beam satellite on the paid lifter, then the tender on a second one.
-PENDING = [{'kit': 'beam', 'dest': 'leo_return', 'site': 'beam_site_v1', 'lifter': 'zerog-lifter-1'},
+PENDING = [{'kit': 'beam', 'dest': 'leo_return', 'site': 'beam_site_v1b', 'lifter': 'zerog-lifter-1'},
            {'kit': 'tender', 'dest': 'leo_return', 'site': 'compute_site_v2', 'lifter': 'lifter-2 (not built)'}]
 # Alan's amended launch window (scripts/preflight.py is the gate; these mirror it for the node table).
 MAX_RISK_PCT, MAX_DEBRIS_T, QUIET_TICKS, RISK_READS = 45.0, 4.0, 20, 10
