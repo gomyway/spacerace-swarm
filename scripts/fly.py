@@ -4,8 +4,11 @@ Every step was flown live on 2026-12-12 (see docs/PLAYBOOK.md). Run one phase at
 
     python3 scripts/fly.py status                       # free: cash, our assets, rank (never the metered /state)
     python3 scripts/fly.py build  --kit compute --tag pr  # lifter-<tag> + <kit>-kit-<tag> + fuel   (~$455k compute, ~$400k tender)
-    python3 scripts/fly.py launch --tag pr              # refuel, bind programs, launch (holds through weather scrubs)
-    python3 scripts/fly.py deploy --tag pr              # after arrival: deploy kit, bind site program, repair
+    python3 scripts/fly.py launch --tag pr --site-id edge-N   # refuel, bind programs, launch (holds through weather scrubs)
+    python3 scripts/fly.py deploy --tag pr --site-id edge-N   # after arrival: deploy kit, bind site program, repair
+
+--site-id is the edge-* id that upload_site_autonomy returned for the site program ($0 to upload). The server binds by
+that id, not by the program name, so launch and deploy refuse to send without it.
     python3 scripts/fly.py repair                       # tender-1 repairs every one of our assets at leo_return ($0)
 
 Token: SPACERACE_API_TOKEN or ~/.spacerace_team_token (ask Leo; never commit it).
@@ -45,6 +48,15 @@ SITE_BY_KIT = {'beam': 'beam_site_v1'}   # Alan: compute_site_v2 would evade for
 
 def site_for(kit):
     return SITE_BY_KIT.get(kit, SITE)
+
+
+NO_SITE_ID = 'edge-? (pass --site-id)'
+
+
+def site_id_of(a):
+    """What bind_site_autonomy must carry: the edge-* id upload_site_autonomy returned. The server does not bind by name."""
+    sid = (getattr(a, 'site_id', '') or '').strip()
+    return sid if sid.startswith('edge-') else NO_SITE_ID
 
 
 def lifter_of(a):
@@ -144,7 +156,7 @@ def cmd_build(api, a):
 
 def cmd_launch(api, a):
     import preflight
-    site = site_for(a.kit)
+    site = getattr(a, 'site', '') or site_for(a.kit)
     ok = preflight.run(a.kit, DEST, site, reads=1 if api.dry else preflight.RISK_READS)
     if not ok and not api.dry:
         sys.exit('preflight FAILED: not launching (docs/LESSONS.md)')
@@ -152,7 +164,7 @@ def cmd_launch(api, a):
     api.act([{'kind': 'refuel_assembly', 'assembly_id': lifter,
               'lox_tonnes': FUEL['lox'], 'lch4_tonnes': FUEL['lch4'], 'lh2_tonnes': FUEL['lh2']},
              {'kind': 'bind_flight_software', 'assembly_id': lifter, 'phase': 'ascent', 'program_id': ASCENT},
-             {'kind': 'bind_site_autonomy', 'assembly_id': lifter, 'program_id': site}], f'fuelbind-{a.tag}')
+             {'kind': 'bind_site_autonomy', 'assembly_id': lifter, 'program_id': site_id_of(a)}], f'fuelbind-{a.tag}')
     for attempt in range(8):
         launch = {'kind': 'launch_transit', 'assembly_id': lifter, 'destination_node': DEST,
                   'launch_azimuth_deg': AZIMUTH, 'kits': [f'{a.kit}-kit-{a.tag}'], 'weather_override': False}
@@ -176,9 +188,21 @@ def cmd_launch(api, a):
 
 def cmd_deploy(api, a):
     # One batch: unpack and bind together, so the satellite never spends a tick without a site program.
-    api.act([{'kind': 'deploy_kit', 'kit_id': f'{a.kit}-kit-{a.tag}', 'label': f'{a.kit}-{a.tag}'},
-             {'kind': 'bind_site_autonomy', 'assembly_id': f'{a.kit}-{a.tag}', 'program_id': site_for(a.kit)}],
-            f'deploy-{a.tag}')
+    label = f'{a.kit}-{a.tag}'
+    r = api.act([{'kind': 'deploy_kit', 'kit_id': f'{a.kit}-kit-{a.tag}', 'label': label},
+                 {'kind': 'bind_site_autonomy', 'assembly_id': label, 'program_id': site_id_of(a)}],
+                f'deploy-{a.tag}')
+    # The docs give bind_site_autonomy an asm-* id only (a label is documented for deploy_kit, not for the bind), so
+    # bind again by the id the deploy returned: $0, and the satellite is not left without a site program if the
+    # same-batch bind by label was refused.
+    asm = next((x.get('created_id') for x in r or [] if str(x.get('created_id') or '').startswith('asm-')), None)
+    if api.dry:
+        asm = asm or '<asm-* id from the deploy receipt>'
+    else:
+        asm = asm or next((x['assembly_id'] for x in assemblies(api) if x.get('label') == label), None)
+    if not asm:
+        sys.exit(f'deployed {label} but found no asm-* id: bind_site_autonomy it by hand NOW (program_id {site_id_of(a)})')
+    api.act([{'kind': 'bind_site_autonomy', 'assembly_id': asm, 'program_id': site_id_of(a)}], f'bind-{a.tag}')
     if not api.dry:
         cmd_repair(api, a)
 
@@ -197,19 +221,25 @@ def cmd_repair(api, a):
         print('nothing at leo_return below 97% health')
 
 
-def main():
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('phase', choices=['status', 'build', 'launch', 'deploy', 'scrap', 'repair'])
     p.add_argument('--kit', choices=sorted(KITS), default='compute')
     p.add_argument('--tag', default='', help='your initials + a number, e.g. pr1 / ac1 (keeps labels unique)')
     p.add_argument('--lifter', default='', help='label of a lifter already on the pad (e.g. zerog-lifter-1): build the kit only')
     p.add_argument('--dry', action='store_true', help='print every batch and send nothing')
-    a = p.parse_args()
+    p.add_argument('--site', default='', help='site program NAME for the preflight (default: by kit, see SITE_BY_KIT)')
+    p.add_argument('--site-id', default='', help='the edge-* id upload_site_autonomy returned for that program ($0): '
+                   'the server binds by this id, not by the name; launch and deploy refuse to send without it')
+    a = p.parse_args(argv)
     import spacerace
     if a.phase in ('build', 'launch', 'deploy', 'scrap') and spacerace.HOLD and not a.dry:
         sys.exit('HOLD (Leo, 2026-12-12): no spending. leo_return is a Kessler debris field '
                  '(46 t, 100% collision risk) that destroyed compute-sat-1 and tender-1. Only `status` and '
                  '`repair` run until Leo lifts the hold; see docs/PLAYBOOK.md.')
+    if a.phase in ('launch', 'deploy') and not a.dry and site_id_of(a) == NO_SITE_ID:
+        sys.exit('launch/deploy need --site-id edge-*: upload_site_autonomy the site program ($0) and pass the id it '
+                 'returns (the server binds by id, not by name). Nothing sent.')
     if a.phase in ('build', 'launch', 'deploy', 'scrap') and not a.tag:
         p.error('--tag is required for build/launch/deploy/scrap (e.g. --tag pr1)')
     {'status': cmd_status, 'build': cmd_build, 'launch': cmd_launch,
