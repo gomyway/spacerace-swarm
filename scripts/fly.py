@@ -166,6 +166,18 @@ def cmd_build(api, a):
     api.act(acts, f'build-{a.tag}')
 
 
+def cmd_refuel(api, a):
+    # Load the lifter's tanks on the pad ahead of the window ($0 from Woomera stock): a refused receipt means the fuel
+    # is not in stock and must be bought first. Then `launch --no-refuel` (top up by hand if boil-off shows in the pulse).
+    lifter = lifter_of(a)
+    r = api.act([{'kind': 'refuel_assembly', 'assembly_id': lifter,
+                  'lox_tonnes': FUEL['lox'], 'lch4_tonnes': FUEL['lch4'], 'lh2_tonnes': FUEL['lh2']}], f'refuel-{a.tag}')
+    if not (r and r[0].get('ok')):
+        sys.exit(f'refuel NOT confirmed ({(r or [{}])[0].get("summary", "receipt missing")}): fuel is probably not in '
+                 'Woomera stock. Post it on issue #5 before buying any.')
+    print(f'{lifter} fuelled; launch later with --no-refuel')
+
+
 def cmd_launch(api, a):
     import preflight
     site = getattr(a, 'site', '') or site_for(a.kit)
@@ -259,7 +271,7 @@ def cmd_repair(api, a):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('phase', choices=['status', 'build', 'launch', 'deploy', 'stow', 'scrap', 'repair'])
+    p.add_argument('phase', choices=['status', 'build', 'refuel', 'launch', 'deploy', 'stow', 'scrap', 'repair'])
     p.add_argument('--kit', choices=sorted(KITS), default='compute')
     p.add_argument('--tag', default='', help='your initials + a number, e.g. pr1 / ac1 (keeps labels unique)')
     p.add_argument('--lifter', default='', help='label of a lifter already on the pad (e.g. zerog-lifter-1): build the kit only')
@@ -273,17 +285,17 @@ def main(argv=None):
                    'receipt was ok and a bind was refused)')
     a = p.parse_args(argv)
     import spacerace
-    if a.phase in ('build', 'launch', 'deploy', 'stow', 'scrap') and spacerace.HOLD and not a.dry:
+    if a.phase in ('build', 'refuel', 'launch', 'deploy', 'stow', 'scrap') and spacerace.HOLD and not a.dry:
         sys.exit('HOLD (Leo, 2026-12-12): no spending. leo_return is a Kessler debris field '
                  '(46 t, 100% collision risk) that destroyed compute-sat-1 and tender-1. Only `status` and '
                  '`repair` run until Leo lifts the hold; see docs/PLAYBOOK.md.')
     if a.phase in ('launch', 'deploy') and not a.dry and site_id_of(a) == NO_SITE_ID:
         sys.exit('launch/deploy need --site-id edge-*: upload_site_autonomy the site program ($0) and pass the id it '
                  'returns (the server binds by id, not by name). Nothing sent.')
-    if a.phase in ('build', 'launch', 'deploy', 'stow', 'scrap') and not a.tag:
+    if a.phase in ('build', 'refuel', 'launch', 'deploy', 'stow', 'scrap') and not a.tag:
         p.error('--tag is required for build/launch/deploy/stow/scrap (e.g. --tag pr1)')
     {'status': cmd_status, 'build': cmd_build, 'launch': cmd_launch,
-     'deploy': cmd_deploy, 'stow': cmd_stow, 'scrap': cmd_scrap, 'repair': cmd_repair}[a.phase](Api(dry=a.dry), a)
+     'deploy': cmd_deploy, 'refuel': cmd_refuel, 'stow': cmd_stow, 'scrap': cmd_scrap, 'repair': cmd_repair}[a.phase](Api(dry=a.dry), a)
 
 
 if __name__ == '__main__':
