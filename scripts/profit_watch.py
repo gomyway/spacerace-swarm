@@ -155,8 +155,7 @@ class History:
     def add(self, snap):
         nodes = snap['nodes']
         row = {'tick': snap['tick'],
-               'win': {k: n.get('collision_risk_pct', 100) <= WINDOW_RISK and n.get('orbital_debris_t', 1e9) <= WINDOW_DEBRIS
-                       for k, n in nodes.items()},
+               'risk': {k: (n.get('collision_risk_pct', 100.0), n.get('orbital_debris_t', 1e9)) for k, n in nodes.items()},
                'supply': {k: v.get('tick_world_supply', 0.0) for k, v in snap['macro'].items()},
                'rivals': sum(e.get('physical_off_earth_assets_value', 0.0) for e in snap.get('leaderboard', [])
                              if e.get('company_id') != US)}
@@ -169,8 +168,9 @@ class History:
     def span(self):
         return max(1, self.rows[-1]['tick'] - self.rows[0]['tick']) if len(self.rows) > 1 else 0
 
-    def active_frac(self, node, prior=0.5):
-        w = [r['win'].get(node, False) for r in self.rows]
+    def active_frac(self, node, prior=0.5, max_risk=WINDOW_RISK):
+        """Share of polls the node sat inside the deploy window: risk <= max_risk and debris <= WINDOW_DEBRIS."""
+        w = [rk <= max_risk and d <= WINDOW_DEBRIS for rk, d in (r['risk'].get(node, (100.0, 1e9)) for r in self.rows)]
         return (sum(w) + prior * 20) / (len(w) + 20)  # shrink to the prior until ~20 polls exist
 
     def hit_rate(self, node):
@@ -195,10 +195,10 @@ def _flow(sec, units, ours, left, a, lam, w, grow, book, tender, chunk):
     base, cap = sec['base_price_usd'], sec['demand_capacity']
     k, stow = 0.65 / cap, STOW_AT[tender]
     h, alive, rev, repair, t = 1.0, 1.0, 0.0, 0.0, 0
-    while t < left and h > stow:
+    while t < left and h > stow + 1e-9:  # same tolerance as the per-tick reference
         n = min(chunk, left - t)
         if not tender:
-            n = min(n, max(1, math.ceil((h - stow) / (a * w)))) if a * w > 0 else n
+            n = min(n, max(1, math.ceil((h - stow) / (a * w) - 1e-9))) if a * w > 0 else n
         q = sec['tick_world_supply'] + grow * (t + (n - 1) / 2.0)
         p_new, p_old = base / (1.0 + k * (q + units)), base / (1.0 + k * q)
         decay = 1.0 - a * lam
@@ -223,8 +223,12 @@ def appraise(snap, hist, resource, node, lifter_paid=False, tender=False, ours_i
         return dict(name=name, feasible=False, cash_usd=None, nev_delta_usd=None, note=r['why'])
     sec, n = snap['macro'][resource], snap['nodes'].get(node, {})
     left = max(0, TICKS_TOTAL - snap['tick'])
-    a, lam = hist.active_frac(node), hist.hit_rate(node)
-    w = wear(min(n.get('collision_risk_pct', 100.0), WINDOW_RISK))  # inside the window risk is <= 45 %
+    # Allowed risk = the lower of the guard's 45 % hard cap and the break-even ceiling at today's price.
+    ceiling = max_risk(snap, hist, resource, node, tender) if r['kind'] == 'flow' else WINDOW_RISK
+    allowed = 0.0 if ceiling is None else min(WINDOW_RISK, ceiling)
+    a = hist.active_frac(node, prior=0.5 if allowed >= WINDOW_RISK else 0.5 * allowed / WINDOW_RISK, max_risk=allowed)
+    lam = hist.hit_rate(node)
+    w = wear(min(n.get('collision_risk_pct', 100.0), allowed))  # deployed only while risk <= allowed
     grow = max(0.0, hist.slope('supply', resource))
     book = r['kit'] * APPRAISE
     cash = r['kit'] + STANDS + (0 if lifter_paid else LIFTER_FUEL) + r.get('extra_cash', 0)
@@ -246,8 +250,35 @@ def appraise(snap, hist, resource, node, lifter_paid=False, tender=False, ours_i
         rev, repair, equip, alive, active, policy = 0.0, 0.0, book, 1.0, 0, 'stay stowed (deploying loses NEV)'
     return dict(name=name, feasible=True, policy=policy, cash_usd=round(cash), nev_delta_usd=round(rev - repair + equip - cash),
                 revenue_usd=round(rev), equipment_end_usd=round(equip), p_survive=round(alive, 3),
-                active_frac=round(a, 2), active_ticks=round(active), deploy_rule_usd_per_tick=per_tick,
+                active_frac=round(a, 2), allowed_risk_pct=round(allowed, 1), active_ticks=round(active), deploy_rule_usd_per_tick=per_tick,
                 note=f'hit {lam * 1000:.1f}/1000 ticks, wear {w:.4f}/tick, rival supply +{grow:.2f}/tick')
+
+
+def max_risk(snap, hist, resource, node, tender=False):
+    """The highest node collision risk (%) at which deploying still does not lose NEV per tick, at today's price:
+    units x price - book x (wear(risk) x f + P_kill) >= 0, with f = REPAIR_PARTS_FRAC when a tender repairs the wear.
+    Above it the guard should stow; None means no risk is acceptable (deploying loses money even in clean orbit)."""
+    r = RESOURCES[resource]
+    if r['kind'] != 'flow':
+        return None
+    book = r['kit'] * APPRAISE
+    margin = r['units'] * price_after(snap['macro'][resource], r['units']) / book - hist.hit_rate(node)
+    f = REPAIR_PARTS_FRAC if tender else 1.0
+    risk = 100.0 * (margin / f - WEAR_CLEAN) / (WEAR_FULL - WEAR_CLEAN)
+    return None if risk < 0 else round(min(100.0, risk), 1)
+
+
+def risk_ceilings(snap, hist):
+    """Per flow resource and LEO node: the break-even risk ceiling with and without a tender, and today's risk."""
+    out = []
+    for res, r in RESOURCES.items():
+        if r['kind'] != 'flow':
+            continue
+        for node in ('leo_return', 'leo_freeflyer'):
+            now = snap['nodes'].get(node, {}).get('collision_risk_pct')
+            out.append(dict(resource=res, node=node, risk_now=now, max_risk=max_risk(snap, hist, res, node, False),
+                            max_risk_tender=max_risk(snap, hist, res, node, True)))
+    return out
 
 
 def appraisals(snap, hist, assets):
@@ -330,6 +361,7 @@ def main():
             assets = assets_from_stream(client)
             rep['valuation'] = valuation(snap, assets)
             rep['launch_appraisals'] = appraisals(snap, hist, assets)
+            rep['risk_ceilings'] = risk_ceilings(snap, hist)
             if a.once:
                 print(f"tick {rep['tick']} cash ${rep['cash_usd']:,} NEV ${rep['nev_usd']:,}")
                 for o in rep['opportunities']:
@@ -337,6 +369,9 @@ def main():
                     print(f"  {'$0 ' if o['zero_cost'] else '   '}{ev:>12}  {o['name']}  | {o['note']}")
                 print('zero-cost profitable now:', [o['name'] for o in rep['zero_cost_profitable']] or 'none')
                 print('valuation:', json.dumps({k: v for k, v in rep['valuation'].items() if k != 'assets'}))
+                print('break-even risk ceilings (deploy only below; None = loses money at any risk):')
+                for c in rep['risk_ceilings']:
+                    print(f"  {c['resource']:<16} {c['node']:<14} now {c['risk_now'] or 0:.1f}%  max {c['max_risk']}%  with tender {c['max_risk_tender']}%")
                 print('launch appraisals (NEV change at match end; one poll of history, so rates are priors):')
                 for o in rep['launch_appraisals']:
                     if not o['feasible']:

@@ -7,8 +7,9 @@ serves it through a fake client, and runs the real pipeline: snapshot -> evaluat
   2. the chunked flow model matches an independent per-tick reference (|err| <= max($50, 1 %));
   3. accounting identities: NEV = revenue - repair + equipment - cash; lifter_paid saves exactly LIFTER_FUEL;
   4. bounds: 0 <= P(survive) <= 1, 0 <= equipment <= book, rank within 1..N;
-  5. monotonicity: more risk never raises a no-tender flow appraisal; more rival supply never raises revenue;
-  6. rare_metals is always reported infeasible; the report is JSON-serializable.
+  5. monotonicity: more risk never raises a no-tender flow appraisal; more rival supply never raises revenue (fixed policy);
+  6. rare_metals is always reported infeasible; the report is JSON-serializable;
+  7. the break-even risk ceiling zeroes the per-tick deploy rule, rises with price, and rises with a tender.
 Run: PYTHONPATH=. python3 tests/test_resources_e2e.py   (CASES env var overrides 10000)
 """
 import copy
@@ -72,7 +73,7 @@ def reference_flow(sec, units, ours, left, a, lam, w, grow, book, tender):
     h = alive = 1.0
     rev = repair = 0.0
     for t in range(left):
-        if h <= stow + 1e-12:
+        if h <= stow + 1e-9:
             break
         q = sec['tick_world_supply'] + grow * t
         pn, po = sec['base_price_usd'] / (1 + k * (q + units)), sec['base_price_usd'] / (1 + k * q)
@@ -134,8 +135,11 @@ class ResourcesE2E(unittest.TestCase):
             r = pw.RESOURCES[res]
             sec = snap['macro'][res]
             left = max(0, pw.TICKS_TOTAL - snap['tick'])
-            a, lam = hist.active_frac(node), hist.hit_rate(node)
-            wr = pw.wear(min(snap['nodes'][node].get('collision_risk_pct', 100.0), pw.WINDOW_RISK))
+            cap = pw.max_risk(snap, hist, res, node, tender)
+            allowed = 0.0 if cap is None else min(pw.WINDOW_RISK, cap)
+            a = hist.active_frac(node, prior=0.5 if allowed >= pw.WINDOW_RISK else 0.5 * allowed / pw.WINDOW_RISK, max_risk=allowed)
+            lam = hist.hit_rate(node)
+            wr = pw.wear(min(snap['nodes'][node].get('collision_risk_pct', 100.0), allowed))
             grow = max(0.0, hist.slope('supply', res))
             book = r['kit'] * pw.APPRAISE
             got = pw._flow(sec, r['units'], ours, left, a, lam, wr, grow, book, tender, pw.CHUNK)
@@ -156,6 +160,20 @@ class ResourcesE2E(unittest.TestCase):
                 self.assertAlmostEqual(full['nev_delta_usd'],
                                        full['revenue_usd'] + full['equipment_end_usd'] - full['cash_usd'], delta=2, msg=ctx)
 
+            # 7. break-even risk ceiling: at the ceiling the per-tick deploy rule is ~0; a higher price never lowers it
+            for ten in (False, True):
+                cap = pw.max_risk(snap, hist, res, node, ten)
+                if cap is not None and 0.0 < cap < 100.0:
+                    m = r['units'] * pw.price_after(sec, r['units']) - book * (
+                        pw.wear(cap) * (pw.REPAIR_PARTS_FRAC if ten else 1.0) + lam)
+                    self.assertLess(abs(m), 0.002 * book + 1.0, ctx)
+                richer = copy.deepcopy(snap)
+                richer['macro'][res]['tick_world_supply'] *= 0.5
+                c2 = pw.max_risk(richer, hist, res, node, ten)
+                self.assertTrue(cap is None or (c2 is not None and c2 >= cap), ctx)
+                if not ten and cap is not None:
+                    self.assertLessEqual(cap, pw.max_risk(snap, hist, res, node, True), ctx)  # repair raises the ceiling
+
             # 5. monotonicity: riskier node never appraises higher (no tender); more rival supply never adds revenue
             if not tender:
                 worse = copy.deepcopy(snap)
@@ -163,10 +181,10 @@ class ResourcesE2E(unittest.TestCase):
                 n['collision_risk_pct'] = min(100.0, n.get('collision_risk_pct', 0.0) + rng.uniform(1, 30))
                 self.assertLessEqual(pw.appraise(worse, hist, res, node, False, False, ours)['nev_delta_usd'],
                                      full['nev_delta_usd'] + 1, ctx)
-            crowded = copy.deepcopy(snap)  # (revenue is 0 when stowed, so compare deployed revenue only)
-            crowded['macro'][res]['tick_world_supply'] += rng.uniform(1, 50)
-            self.assertLessEqual(pw.appraise(crowded, hist, res, node, False, tender, ours)['revenue_usd'],
-                                 full['revenue_usd'] + 1, ctx)
+            # more rival supply never adds revenue at a fixed policy (the adaptive ceiling may legitimately shift it)
+            crowded = dict(sec, tick_world_supply=sec['tick_world_supply'] + rng.uniform(1, 50))
+            more = pw._flow(crowded, r['units'], ours, left, a, lam, wr, grow, book, tender, pw.CHUNK)
+            self.assertLessEqual(more[0], got[0] + 1e-6, ctx)
         print(f'\n{CASES} e2e cases passed; worst chunked-vs-reference relative error {worst:.2e}')
 
 
