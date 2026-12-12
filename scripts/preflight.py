@@ -26,6 +26,8 @@ FAIRING_MAX_Q_KPA = 54.0
 REQUIRED_SCENARIOS = ['kessler_debris', 'orbital_conjunction', 'cme_storm', 'high_heat']
 MIN_STAND_HEALTH = 0.95
 PAD_LAT = -30.955            # earth_woomera
+# Leo waived the repair-tender-first rule for these clean nodes; scripts/guard.py must run instead (repack < 60%).
+TENDER_WAIVED = {'meo_ring': 'Leo, 2026-12-12 (issue #5): 1% risk; guard.py repacks before 50% health'}
 
 
 def _catalog(path=None):
@@ -89,9 +91,10 @@ def check_site(site):
     with open(os.path.join(ROOT, 'docs', 'qualification.json')) as f:
         runs = [r for r in json.load(f)['autonomy'] if r['program'] == site]
     for sc in REQUIRED_SCENARIOS:
-        best = max((r for r in runs if r['scenario'] == sc), key=lambda r: r['final_health'], default=None)
+        best = max((r for r in runs if r['scenario'] == sc and not r.get('known_bug') and 'BUG' not in r.get('notes', '')),
+                   key=lambda r: r['final_health'], default=None)
         ok = bool(best and best['survived'] and best['overheat_ticks'] == 0 and best['final_health'] >= MIN_STAND_HEALTH
-                  and 'BUG' not in best.get('notes', ''))
+                  and 'BUG' not in best.get('notes', '') and not best.get('known_bug'))
         out.append((f'stand {sc}', ok, f"health {best['final_health']}" if best else 'never run (needs a $750 stand run, ask Leo)'))
     return out
 
@@ -99,6 +102,8 @@ def check_site(site):
 def check_repair(kit, dest, assemblies):
     if kit == 'tender':
         return [('repair capability at destination', True, 'this kit IS the fabricator')]
+    if dest in TENDER_WAIVED:
+        return [('repair capability at destination', True, f'waived: {TENDER_WAIVED[dest]}')]
     have = [a for a in assemblies if a.get('node_id') == dest and 'tender' in str(a.get('label', ''))
             and (a.get('health') or 0) > 0.5]
     return [('repair capability at destination', bool(have),

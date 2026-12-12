@@ -41,6 +41,9 @@ AZIMUTH = 46.36
 FUEL = {'lox': 414.0, 'lch4': 90.2, 'lh2': 15.7}
 LOX_FRAC = 0.857            # hydrolox
 MARGIN = 1.15               # carry 15% more than the textbook burn
+SAT_TANK_T = 12.0           # bp-38289 has no propellant_tank: thruster module is rated 12 t, frame's 18 t is cargo.
+                            # A refuel above capacity is refused (lifter: 522 t asked of 520 t). Add a
+                            # propellant_tank (+1 t, +54 t fuel) if the server refuses 12 t.
 
 
 def hohmann(h1_km=LEO_ALT_KM, h2_km=MEO_ALT_KM, plane_deg=PLANE_CHANGE_DEG):
@@ -59,7 +62,7 @@ def prop_needed_t(dv_ms, dry_t=SAT_DRY_T, isp_s=ISP_S):
 
 def batches():
     dv, tof = hohmann()
-    fuel = round(prop_needed_t(dv) * MARGIN, 1)
+    fuel = round(min(prop_needed_t(dv) * MARGIN, SAT_TANK_T), 1)
     lox, lh2 = round(fuel * LOX_FRAC, 2), round(fuel * (1 - LOX_FRAC), 2)
     return {
         'build': ('ancientscience-meo-build-v1', [
@@ -92,7 +95,8 @@ def main():
     dv, tof = hohmann()
     need = prop_needed_t(dv)
     print(f'transfer {LEO} -> {MEO}: dv {dv:.0f} m/s, tof {tof:.3f} h, satellite fuel {need:.1f} t '
-          f'(carry {need * MARGIN:.1f} t; frame holds 18 t; lifter has ~16-19 t left in orbit)')
+          f'(carry {min(need * MARGIN, SAT_TANK_T):.1f} t, capped at the 12 t thruster rating; real lifters arrived with\n'
+          f'12.2-13.9 t and LOST ~0.04 t/tick to boil-off at leo_return: run `handoff` the moment `arrived` shows)')
     b = batches()
     for name in (b if a.phase == 'plan' else [a.phase]):
         key, acts = b[name]
