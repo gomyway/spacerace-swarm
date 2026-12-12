@@ -44,7 +44,7 @@ class StatusServerTest(unittest.TestCase):
         self.assertEqual([(a['label'], a['node'], a['health'], a['state']) for a in s['assemblies']],
                          [('lifter-2', 'leo_return', 0.42, 'fault'), ('compute-sat-1', 'leo_return', 0.51, 'operating')])
         self.assertEqual((len(s['receipts']), len(s['events'])), (31, 50))
-        self.assertFalse(s['preflight']['pass'])               # compute_site_v2 has no stand runs on record
+        self.assertEqual(s['preflight']['mission']['site'], 'beam_site_v1b')    # the program fly.py flies
         self.assertEqual(set(s['market']), {'orbital_compute', 'beamed_energy'})
         self.assertIn('collision_risk_pct', s['nodes']['leo_return'])
         logs = call(col, 'GET', '/logs')[1].splitlines()
@@ -85,14 +85,39 @@ class StatusServerTest(unittest.TestCase):
         self.assertEqual([json.loads(x) for x in call(col, 'GET', '/logs')[1].splitlines()], rows)
         self.assertIn('ALERT', call(col, 'GET', '/')[1])
 
-    def test_risk_window_needs_50_unbroken_ticks(self):
+    def test_launch_window_is_median_risk_debris_and_quiet_ticks(self):
         w = ss.RiskWindow()
-        for t in range(100, 160, 5):
-            w.add(t, 20.0, 1.0)
+        for k, risk in enumerate([30, 44, 60, 38, 41, 70, 35, 43, 39, 40]):      # median 41: two spikes do not close it
+            w.add(100 + k, float(risk), 1.0)
         self.assertTrue(w.passed())
-        w.add(160, 31.8, 2.6)                                  # the flicker seen live on 2026-12-12
-        w.add(165, 20.0, 1.0)
-        self.assertEqual((w.passed(), w.held_ticks()), (False, 0))
+        w.add(110, 40.0, 1.0, impact_ticks=[108])                                # an impact 2 ticks ago closes it
+        self.assertEqual((w.passed(), w.quiet_ticks()), (False, 2))
+        w.add(128, 40.0, 4.2, impact_ticks=[108])                                # quiet again, but debris over 4 t
+        self.assertFalse(w.passed())
+        w.add(129, 40.0, 3.0, impact_ticks=[108])
+        self.assertTrue(w.passed())
+
+    def test_launch_trigger_needs_every_condition_at_once(self):
+        col = ss.Collector(source='test')
+        col.tick = 4300
+        col.market = {'beamed_energy': {'price_usd': 165.0, 'base_price_usd': 480.0, 'saturation_ratio': 2.9,
+                                        'world_supply': 396.0, 'unit': 'MWh'}}
+        for t in range(4291, 4301):
+            col.windows['leo_return'].add(t, 30.0, 1.0)
+            col.windows['leo_freeflyer'].add(t, 20.0, 0.5)          # clean, but no transfer twin on record
+        orig = ss._static_checks
+        ss._static_checks = lambda site: [('stands', True, '')]
+        try:
+            t = col.launch_trigger()
+            self.assertEqual((t['met'], t['nodes_open']), (True, ['leo_return']))
+            col.windows['leo_return'].add(4301, 30.0, 9.0)             # a debris jump closes it
+            self.assertFalse(col.launch_trigger()['met'])
+            col.windows['leo_return'].add(4302, 30.0, 1.0)
+            col.market['beamed_energy']['price_usd'] = 120.0             # so does a price under the floor
+            self.assertFalse(col.launch_trigger()['met'])
+            self.assertIn('Launch trigger', ss.render_html(col.status()))
+        finally:
+            ss._static_checks = orig
 
 
 if __name__ == '__main__':

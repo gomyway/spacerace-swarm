@@ -22,7 +22,8 @@ QUIET_TICKS = 20             # no recent_impacts at the destination for this man
 RISK_READS = 10              # live reads for the median (one per tick); 1 when a catalog file is given
 MAX_PLANE_CHANGE_DEG = 3.0   # starter lifter has ~0.8 km/s spare in orbit
 CASH_RESERVE_USD = 1_500_000
-COST_USD = {'compute': 470_000, 'tender': 420_000,
+# tender: kit-38659 + cargo already bought; what is left is lifter-2 (~$181k) + fuel (~$110k).
+COST_USD = {'compute': 470_000, 'tender': 291_000,
             'beam': 190_000}   # beam: kit only (bp-39495, 13.45 t); it flies on the already-paid zerog-lifter-1 and fuel
 TWIN_SEEDS = 20
 FAIRING_MAX_Q_KPA = 54.0
@@ -33,7 +34,7 @@ PAD_LAT = -30.955            # earth_woomera
 # Leo waived the repair-tender-first rule for these clean nodes; scripts/guard.py must run instead (repack < 60%).
 TENDER_WAIVED = {'meo_ring': 'Leo, 2026-12-12 (issue #5): 1% risk; guard.py repacks before 50% health'}
 # Per-kit waiver: Leo's ruling for the beam trial is that guard_v2.py replaces the tender-first rule.
-TENDER_WAIVED_KIT = {('beam', 'leo_return'): 'Leo, 2026-12-12 (issue #5): guard_v2.py must run from deploy; tender stays on the ground'}
+TENDER_WAIVED_KIT = {('beam', 'leo_return'): 'Leo, 2026-12-12 (issue #5): the tender follows on lifter-2; the beam stays stowed until the tender is at the node, then guard_v2 deploys it'}
 
 
 def _catalog(path=None):
