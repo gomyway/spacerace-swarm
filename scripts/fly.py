@@ -82,8 +82,12 @@ class Api:
 
 
 def assemblies(api):
-    # compact telemetry: 2 free pulls per 16 ticks. assemblies is a dict keyed by assembly id.
-    a = api.get('/v1/company/telemetry?compact=true').get('assemblies') or {}
+    # FREE: newest telemetry_pulse on the company stream ($0); 64 packets so a busy tick of receipts can't hide it. Do NOT use /v1/company/telemetry here: beyond
+    # 2 compact pulls per 16 ticks each call is billed (~$300 each, seen live 2026-12-12 from repeated `status`).
+    seq = api.get('/v1/company/whoami').get('stream_latest_seq', 0)
+    pk = api.get(f'/v1/company/stream?after_seq={max(0, seq - 64)}&limit=200').get('packets') or []
+    pulses = [p for p in pk if p.get('kind') == 'telemetry_pulse']
+    a = (pulses[-1]['data'].get('assemblies') if pulses else None) or []
     out = []
     for aid, x in (a.items() if isinstance(a, dict) else ((y.get('assembly_id'), y) for y in a)):
         hw = x.get('hardware') or {}
