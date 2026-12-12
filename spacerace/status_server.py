@@ -47,6 +47,9 @@ PENDING = [{'kit': 'beam', 'dest': 'leo_return', 'site': 'beam_site_v1', 'lifter
            {'kit': 'tender', 'dest': 'leo_return', 'site': 'compute_site_v2', 'lifter': 'lifter-2 (not built)'}]
 # Alan's amended launch window (scripts/preflight.py is the gate; these mirror it for the node table).
 MAX_RISK_PCT, MAX_DEBRIS_T, QUIET_TICKS, RISK_READS = 45.0, 4.0, 20, 10
+# Launch trigger (issue #5, hack2 proposal v3): the pair flies only when ALL of these hold at the same time.
+TRIGGER = {'min_beam_usd': 150.0, 'min_ticks_left': 2500, 'cutoff_tick': None}   # cutoff None = match end
+TWIN_OK = {'leo_return'}     # flown three times from Woomera; leo_freeflyer needs Alan's transfer twin (--twin-ok)
 
 
 class RiskWindow:
@@ -309,6 +312,40 @@ class Collector:
         return {'mission': mission, 'pass': all(ok for _, ok, _ in checks),
                 'checks': [{'name': n, 'ok': bool(ok), 'detail': why} for n, ok, why in checks]}
 
+    def launch_trigger(self):
+        """Is this the moment to ASK for the launch? Shown only: nothing here launches or approves anything."""
+        price = (self.market.get('beamed_energy') or {}).get('price_usd')
+        total = ((self.catalog or {}).get('meta') or {}).get('default_match_ticks') or 10_080
+        cutoff = TRIGGER['cutoff_tick'] or total
+        left = None if self.tick is None else cutoff - self.tick
+        site = PENDING[0]['site']
+        try:
+            sys.path.insert(0, os.path.join(ROOT, 'scripts'))
+            bad = [n for n, ok, _ in _static_checks(site) if not ok]
+        except Exception as e:                # a broken gate script must not take the page down
+            bad = [f'preflight unavailable: {type(e).__name__}']
+        common = [('beam price', price is not None and price >= TRIGGER['min_beam_usd'],
+                   f'{_money(price)}/MWh (min ${TRIGGER["min_beam_usd"]:.0f})'),
+                  ('ticks left', left is not None and left >= TRIGGER['min_ticks_left'],
+                   f'{left} before tick {cutoff} (min {TRIGGER["min_ticks_left"]})'),
+                  (f'{site} ascent twin + stands', not bad, 'all pass' if not bad else 'failing: ' + ', '.join(bad)[:160])]
+        nodes = {}
+        for n, w in self.windows.items():
+            q, med = w.quiet_ticks(), w.median()
+            checks = [('median risk', len(w.risks) >= RISK_READS and med <= w.max_risk,
+                       f'{_num(med, "{:.1f}")} % over {len(w.risks)} read(s) (max {w.max_risk:.0f} % over {RISK_READS})'),
+                      ('debris', w.debris is not None and w.debris <= w.max_debris,
+                       f'{_num(w.debris, "{:.1f}")} t (max {w.max_debris:.0f} t)'),
+                      ('quiet', w.last_tick is not None and (q is None or q >= w.quiet),
+                       'no impact seen' if q is None else f'{q} ticks since an impact (min {w.quiet})'),
+                      ('transfer twin', n in TWIN_OK, 'flown from Woomera' if n in TWIN_OK else "needs Alan's twin (--twin-ok)")]
+            nodes[n] = {'ok': all(ok for _, ok, _ in checks),
+                        'checks': [{'name': c, 'ok': bool(ok), 'detail': why} for c, ok, why in checks]}
+        open_nodes = [n for n, v in nodes.items() if v['ok']]
+        return {'met': bool(open_nodes) and all(ok for _, ok, _ in common), 'nodes_open': open_nodes,
+                'common': [{'name': c, 'ok': bool(ok), 'detail': why} for c, ok, why in common], 'nodes': nodes,
+                'note': 'when met: post the launch request on issue #5; a human approves, a human fires'}
+
     def status(self):
         import spacerace
         with self.lock:
@@ -325,6 +362,7 @@ class Collector:
                 'home_weather': (self.pulse or {}).get('home_weather'),
                 'market': dict(self.market),
                 'nodes': {n: w.view() for n, w in self.windows.items()},
+                'launch_trigger': self.launch_trigger(),
                 'preflight': self.preflight(PENDING[0]), 'preflight_next': [self.preflight(m) for m in PENDING[1:]],
                 'recent_impacts': [{k: i.get(k) for k in ('tick', 'node_id', 'kind', 'debris_added_t', 'summary')}
                                    for i in self.impacts],
@@ -456,9 +494,15 @@ class Poller(threading.Thread):
                 self.col.error(what, e)
 
     def run(self):
-        next_snapshot = 0.0
+        next_snapshot, met = 0.0, None
         while not self.stop.is_set():
             self.once()
+            with self.col.lock:
+                t = self.col.launch_trigger()
+            if met is not None and t['met'] != met:        # one log line each time the trigger flips
+                self.col.note('launch_trigger', met=t['met'], nodes_open=t['nodes_open'],
+                              failing=[c['name'] for c in t['common'] if not c['ok']])
+            met = t['met']
             self.col.tail_guard(self.guard_log)       # local file reads, not network calls
             self.col.tail_strategist(self.strategist_log)
             if time.time() >= next_snapshot and self.col.cash is not None:
@@ -531,6 +575,13 @@ def render_html(s):
                         [[k, _num(v['collision_risk_pct'], '{:.1f}'), _num(v['median_risk_pct'], '{:.1f}'),
                           _num(v['orbital_debris_t'], '{:.1f}'), _num(v['quiet_ticks'], '{}'), ok(v['gate_ok']),
                           _num(v['tick'], '{}')] for k, v in s['nodes'].items()]))
+    lt = s.get('launch_trigger')
+    if lt:
+        parts.append(f'<h2>Launch trigger <span class="{"ok" if lt["met"] else "bad"}">{"MET" if lt["met"] else "NOT MET"}'
+                     '</span> <span class="dim">(all must hold at once; then a human asks on issue #5)</span></h2>')
+        parts.append(_table(['where', 'condition', 'result', 'detail'],
+                            [['any', c['name'], ok(c['ok']), c['detail']] for c in lt['common']]
+                            + [[n, c['name'], ok(c['ok']), c['detail']] for n, v in lt['nodes'].items() for c in v['checks']]))
     if s.get('recent_impacts'):
         parts.append('<h2>Recent impacts <span class="dim">(game-wide, public catalog)</span></h2>')
         parts.append(_table(['tick', 'node', 'debris +t', 'what'],
@@ -624,11 +675,16 @@ def serve(col, host='127.0.0.1', port=PORT):
 def add_beam_args(p):
     p.add_argument('--beam-site', help=f'site program the beam launch will fly (default {PENDING[0]["site"]})')
     p.add_argument('--beam-dest', help=f'destination node of the beam launch (default {PENDING[0]["dest"]})')
+    p.add_argument('--twin-ok', action='append', metavar='NODE', help='a node the transfer twin has cleared (repeatable)')
+    p.add_argument('--cutoff-tick', type=int, help='tick at which the score that counts is read (default: match end)')
 
 
 def set_beam(a):
     """The preflight shown for the beam launch follows the team's choice of program and orbit (issue #5)."""
     PENDING[0].update({k: v for k, v in (('site', a.beam_site), ('dest', a.beam_dest)) if v})
+    TWIN_OK.update(a.twin_ok or [])
+    if a.cutoff_tick:
+        TRIGGER['cutoff_tick'] = a.cutoff_tick
 
 
 def main(argv=None):

@@ -97,6 +97,28 @@ class StatusServerTest(unittest.TestCase):
         w.add(129, 40.0, 3.0, impact_ticks=[108])
         self.assertTrue(w.passed())
 
+    def test_launch_trigger_needs_every_condition_at_once(self):
+        col = ss.Collector(source='test')
+        col.tick = 4300
+        col.market = {'beamed_energy': {'price_usd': 165.0, 'base_price_usd': 480.0, 'saturation_ratio': 2.9,
+                                        'world_supply': 396.0, 'unit': 'MWh'}}
+        for t in range(4291, 4301):
+            col.windows['leo_return'].add(t, 30.0, 1.0)
+            col.windows['leo_freeflyer'].add(t, 20.0, 0.5)          # clean, but no transfer twin on record
+        orig = ss._static_checks
+        ss._static_checks = lambda site: [('stands', True, '')]
+        try:
+            t = col.launch_trigger()
+            self.assertEqual((t['met'], t['nodes_open']), (True, ['leo_return']))
+            col.windows['leo_return'].add(4301, 30.0, 9.0)             # a debris jump closes it
+            self.assertFalse(col.launch_trigger()['met'])
+            col.windows['leo_return'].add(4302, 30.0, 1.0)
+            col.market['beamed_energy']['price_usd'] = 120.0             # so does a price under the floor
+            self.assertFalse(col.launch_trigger()['met'])
+            self.assertIn('Launch trigger', ss.render_html(col.status()))
+        finally:
+            ss._static_checks = orig
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -43,6 +43,8 @@ Standing team decisions (do not propose against them):
 - A launch needs the preflight to pass: destination median collision risk <= 45 % over 10 reads, debris <= 4 t,
   20 ticks without an impact at the node, and the site program qualified on the test stands.
 - Assets in orbit are protected by the repack guard (stow when risk or damage rises). A wreck must be scrapped.
+- The snapshot's launch_trigger lists the team's conditions for asking to launch. If it is not met, do not propose a
+  launch now; say which condition is closest to flipping and what to prepare at $0 meanwhile.
 
 Given the snapshot, return the 1 to 3 most valuable next moves for the team, best first. Each needs a concrete action
 (what, with which asset, where, under which condition) and a reason that cites numbers from the snapshot. Waiting is a
@@ -97,6 +99,12 @@ def snapshot(status, match_ticks=MATCH_TICKS):
                        'saturation_ratio': v.get('saturation_ratio')} for k, v in (status.get('market') or {}).items()},
         'nodes': {n: {k: v.get(k) for k in ('collision_risk_pct', 'median_risk_pct', 'risk_reads', 'orbital_debris_t',
                                              'quiet_ticks', 'gate_ok')} for n, v in (status.get('nodes') or {}).items()},
+        'launch_trigger': {'met': (status.get('launch_trigger') or {}).get('met'),
+                           'nodes_open': (status.get('launch_trigger') or {}).get('nodes_open'),
+                           'failing': [f'{n}: {c["name"]} ({c["detail"]})' for n, cs in
+                                       [('any', (status.get('launch_trigger') or {}).get('common') or [])]
+                                       + [(k, v['checks']) for k, v in ((status.get('launch_trigger') or {}).get('nodes') or {}).items()]
+                                       for c in cs if not c['ok']]},
         'pending_launches': [_preflight(pf) for pf in [status.get('preflight') or {}]
                              + list(status.get('preflight_next') or [])],
     }
