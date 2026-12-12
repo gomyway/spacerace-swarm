@@ -34,7 +34,7 @@ PAD_LAT = -30.955            # earth_woomera
 # Leo waived the repair-tender-first rule for these clean nodes; scripts/guard.py must run instead (repack < 60%).
 TENDER_WAIVED = {'meo_ring': 'Leo, 2026-12-12 (issue #5): 1% risk; guard.py repacks before 50% health'}
 # Per-kit waiver: Leo's ruling for the beam trial is that guard_v2.py replaces the tender-first rule.
-TENDER_WAIVED_KIT = {('beam', 'leo_return'): 'Leo, 2026-12-12 (issue #5): guard_v2.py must run from deploy; tender stays on the ground'}
+TENDER_WAIVED_KIT = {('beam', 'leo_return'): 'Leo, 2026-12-12 (issue #5): the tender follows on lifter-2; the beam stays stowed until the tender is at the node, then guard_v2 deploys it'}
 
 
 def _catalog(path=None):
