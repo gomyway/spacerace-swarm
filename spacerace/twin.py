@@ -10,7 +10,7 @@ from spacerace.sim.ascent import load_step, run_ascent
 __all__ = ['simulate_ascent', 'load_step']
 
 
-def simulate_ascent(source, seed, blueprint_id='bp_starter_lifter_mk1', payload_t=0.0):
+def simulate_ascent(source, seed, blueprint_id='bp_starter_lifter_mk1', payload_t=0.0):  # preflight should pass 13.5 (full cargo; beam kit 13.45 t)
     """Fly `source` (def step(telem, mem)) through ascent. seco is True only for an explicit engine cutoff
     (throttle 0) into a valid orbit (periapsis >= 145 km, e < 0.22), the server's orbit_achieved test."""
     if blueprint_id != 'bp_starter_lifter_mk1':
