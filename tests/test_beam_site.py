@@ -35,6 +35,13 @@ class BeamSite(unittest.TestCase):
         self.assertFalse(cmd['evade_conjunction'])
         cmd = vmcheck.run(SRC, 'step_site', {'collision_risk_pct': 60.0}, {})  # above the band
         self.assertTrue(cmd['evade_conjunction'])
+        # dark tick (4 lit / 2 dark in LEO, 170 kWh): transmitters off, no beaming-as-heater, repair only below 0.75
+        dark = {'solar_gen_kw': 0.0, 'bus_temp_k': 250.0, 'health': 0.85, 'battery_kwh': 120.0, 'battery_cap_kwh': 170.0}
+        cmd = vmcheck.run(SRC, 'step_site', dark, {})
+        self.assertEqual(cmd['duty_cycle'], 0.0)
+        self.assertFalse(cmd['enabled'])
+        self.assertFalse(cmd['auto_repair'])
+        self.assertTrue(vmcheck.run(SRC, 'step_site', dict(dark, health=0.7), {})['auto_repair'])
         mem = {}
         vmcheck.run(SRC, 'step_site', {'loop_a_kpa': 250.0, 'loop_b_kpa': 250.0}, mem)
         cmd = vmcheck.run(SRC, 'step_site', {'loop_a_kpa': 230.0, 'loop_b_kpa': 250.0}, mem)

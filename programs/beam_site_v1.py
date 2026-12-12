@@ -3,6 +3,7 @@
 # Grammar: no is/try/lambda/class/tuples//=,%=,**=; every telem read tolerates missing/None keys.
 
 EVADE_RISK_PCT = 45.0  # docs/STRATEGY.md section 3: above the LEO background band
+DARK_REPAIR_BELOW = 0.75  # health below which repair runs through a dark tick
 MAX_DUTY = 1.0     # 1.5 = overdrive (heat ~duty^2, wear ~duty^2.6); raise only once the stand/live confirms revenue
 T_SET = 325.0      # bus setpoint; thermal throttle starts at 345 K, runaway damage at 395 K
 T_COLD = 255.0     # below this make heat (beam first, heater if beaming is not allowed)
@@ -75,7 +76,9 @@ def step_site(telem, mem):
     out["evade_conjunction"] = evade
 
     health = num(telem, "health", 1.0)
-    repair = health < 0.9 or flag(telem, "has_active_fault")
+    dark = num(telem, "solar_gen_kw", 0.0) + num(telem, "nuclear_gen_kw", 0.0) < 1.0
+    # LEO is 4 lit / 2 dark ticks and the bus has 170 kWh: in the dark repair (15 kW) only when it matters.
+    repair = health < (DARK_REPAIR_BELOW if dark else 0.9) or flag(telem, "has_active_fault")
     out["auto_repair"] = repair
     rep_kw = 0.0
     if repair:
@@ -126,12 +129,14 @@ def step_site(telem, mem):
         d_th = 1.0 + (d_th - 1.0) * 0.5  # overdrive heat grows ~duty^2
 
     duty = min(MAX_DUTY, d_th)
-    if budget < 0.0:
-        duty = min(duty, max(0.0, 1.0 + budget / full_kw))
+    duty = min(duty, max(0.0, budget / full_kw))  # transmitters may draw only the power that is there
     if safe or evade:
         duty = min(duty, 0.2 if safe else 0.5)
-    if need > 0.0 and duty < 0.5 and not safe:
-        duty = 0.5  # beaming heat is the cheapest heater
+    if need > 0.0 and duty < 0.5 and not safe and not dark:
+        duty = min(0.5, max(duty, budget / full_kw))  # beaming heat is the cheapest heater, if powered
+    if dark:
+        duty = 0.0  # nothing to beam without sun; switch the transmitters off so the battery carries the bus
+        out["enabled"] = False
     duty = max(0.0, duty)
 
     heater = 0.0
