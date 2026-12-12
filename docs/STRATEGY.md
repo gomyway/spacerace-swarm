@@ -1,5 +1,12 @@
 # Strategy: what pays now, and when to be in orbit (2026-12-12, tick ~2750)
 
+> **Later decisions on issue #5 (2026-12-12 21:08-21:13Z) supersede parts of this page.** The two-transmitter beam
+> satellite is now a go on `zerog-lifter-1` (section 1 scores it no-go; that row read one lit tick of `solar_flux`,
+> see `scripts/profit_watch.py`). The stow and deploy thresholds in section 3 are replaced by the stricter ones in
+> `scripts/guard_v2.py` (stow: debris > 4 t, median risk > 45 %, health < 0.80 / 0.75 with a tender; deploy: debris
+> <= 2 t, median risk <= 40 %, 30 quiet ticks). The launch window is debris <= 4 t, median risk <= 45 % over 10 reads
+> and 20 ticks with no new impacts.
+
 Merged from two reviews run today, using free data only:
 - an 11-lens profit discovery, with each lens checked by an adversarial reviewer (22 agents);
 - a 6-lens review of the adaptive deploy/stow/switch policy.

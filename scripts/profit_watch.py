@@ -34,6 +34,12 @@ KIT_VALUE = 121_000           # physical_off_earth_assets_value while stowed (me
 SPIKE_RATE = 1 / 160.0       # shatter spikes at leo_return, prior per tick (est., STRATEGY section 3)
 COMPUTE_PFLOPS = 4.5
 BEAM_KW, BEAM_COUPLING_LEO = 420.0, 0.62
+BEAM_COUPLING = {'sso_polar': 0.88}                    # physics.md section 5; every other node here is LEO (0.62)
+# The catalog's solar_flux is the value for this one tick. The LEO nodes cycle 1.03, 1.03, 0.95, 0.95, 0.0, 0.0
+# (live ticks 3078-3090): reading it directly scores a beam satellite 1.5x too high on a lit tick and $0 on a dark
+# one, so the ranking flipped every few ticks. Use the cycle mean. sso_polar showed no dark ticks (flux ~1.02).
+LEO_CYCLE_NODES = ('leo_return', 'leo_freeflyer', 'leo_equatorial')
+LEO_SUNLIT_MEAN = 0.66
 LAUNCH_COST = {'marginal': 176_000, 'full': 460_000}   # reuse sunk lifter+fuel vs build new (docs/STRATEGY.md)
 
 
@@ -85,8 +91,8 @@ def evaluate(snap):
             continue
         r, d = n.get('collision_risk_pct', 100.0), n.get('orbital_debris_t', 1e9)
         life = min(left, (1.0 - REPACK_AT) / wear(r))
-        flux = n.get('solar_flux', 0.94)
-        mwh = 2 * BEAM_KW / 1000.0 * SIM_H_PER_TICK * BEAM_COUPLING_LEO * flux
+        flux = LEO_SUNLIT_MEAN if nid in LEO_CYCLE_NODES else n.get('solar_flux', LEO_SUNLIT_MEAN)
+        mwh = 2 * BEAM_KW / 1000.0 * SIM_H_PER_TICK * BEAM_COUPLING.get(nid, BEAM_COUPLING_LEO) * flux
         for kind, per_tick in (('compute', comp), ('beam x2', price_after(beam_sec, mwh) * mwh)):
             for basis, cost in LAUNCH_COST.items():
                 ev = per_tick * life * math.exp(-SPIKE_RATE * life) - cost
