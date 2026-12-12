@@ -3,7 +3,8 @@
   "flight": [
     {"program": "ascent_v1", "program_id": "gnc-37243", "blueprint": "bp_starter_lifter_mk1", "ok": true,
      "orbit_km": [179.0, 212.5], "max_q_kpa": 29.6, "peak_g": 5.2, "fuel_left_t": 25.95, "fee_usd": 2000,
-     "when": "2026-12-12", "notes": "also flew live 4x to leo_return: 176-181 x 204-205 km, payload up to 13.4 t"}
+     "when": "2026-12-12", "notes": "also flew live 4x to leo_return: 176-181 x 204-205 km, payload up to 13.4 t"},
+    {"program": "reentry_v1", "blueprint": "bp-38054", "phase": "atmospheric_reentry", "ok": true, "touchdown_ms": 7.79, "peak_g": 3.7, "peak_heat_kw_m2": 866, "payload_t": 8.5, "fuel_left_t": 0.12, "fee_usd": 2000, "when": "2026-12-12", "notes": "run by Pramod's session; zerog-return-capsule-mk1, mass 13.4 t; thin margin on touchdown speed"}
   ],
   "autonomy": [
     {"program": "compute_site_v1", "scenario": "high_heat", "seed": 42, "survived": true, "final_health": 1.0,
@@ -15,6 +16,8 @@
     {"program": "compute_site_v1c", "scenario": "high_heat", "seed": 7, "survived": true, "final_health": 1.0,
      "overheat_ticks": 0, "brownout_ticks": 0, "fee_usd": 750, "notes": "same duty-0 bug"},
     {"program": "compute_site_v1d", "scenario": "cme_storm", "seed": 7, "survived": true, "final_health": 0.90,
-     "overheat_ticks": 0, "brownout_ticks": 0, "fee_usd": 750, "notes": "full duty; health 0.90 after 72 ticks is too much wear"}
+     "overheat_ticks": 0, "brownout_ticks": 0, "fee_usd": 750, "notes": "full duty; health 0.90 after 72 ticks is too much wear"},
+    {"program": "compute_site_v1e", "scenario": "kessler_debris", "seed": 42, "survived": true, "final_health": 1.0, "overheat_ticks": 0, "brownout_ticks": 0, "fee_usd": 750, "notes": "run by Pramod's session 2026-12-12 with code from programs/compute_site_v1e.py; duty 1.0 all 72 ticks; 14 conjunction_avoided; bus 276-288 K; boiloff 0.72 t; scenario risk only 38% -> 25% and 16 -> 10 t debris, far below live LEO (100%)"},
+    {"program": "zerog_site_v1", "scenario": "high_heat", "seed": 42, "survived": true, "final_health": 1.0, "overheat_ticks": 0, "brownout_ticks": 0, "fee_usd": 750, "known_bug": "duty_cycle 0.0 for all 72 ticks: survived by doing nothing, not valid evidence", "notes": "run by Pramod's session 2026-12-12; bus 338 K flat"}
   ]
 }
