@@ -11,8 +11,9 @@ bind_site_autonomy behind --allow-deploy (any other action kind raises). It neve
 bids, and never touches a healthy lifter.
 
 SCRAP: any of our off-Earth assets at health <= 0.05 is a wreck; it is scrapped on its second low read (a wreck
-shatters about 50 ticks later into 8-14 t of debris that hits our other assets; scrap cannot be undone). CANCEL: a deploy the server queued for a later uplink
-pass is cancelled (cancel_queued_command) if a stow trigger fires at its node before it executes.
+shatters about 50 ticks later into 8-14 t of debris that hits our other assets; scrap cannot be undone). CANCEL: a
+deploy the server queued for a later uplink pass is cancelled (cancel_queued_command) if a stow trigger fires at its
+node before it executes.
 
 STOW (repack_assembly, the same tick, all exposed assets in one batch) on any one of:
   R1 debris at the node jumped >= +0.5 t since the last read      R6 health < 0.75 with a tender (repair below 0.90)
