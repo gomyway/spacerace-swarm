@@ -1,0 +1,57 @@
+"""Offline checks for programs/beam_site_v1.py in the spacerace/sim/beam_site.py surrogate.
+
+python3 -m unittest discover -s tests -p test_beam_site.py -v   (stdlib only, no network)
+"""
+import os
+import unittest
+
+from spacerace import vm_lint, vmcheck
+from spacerace.sim.beam_site import SCENARIOS, run_beam
+
+SRC = open(os.path.join(os.path.dirname(__file__), '..', 'programs', 'beam_site_v1.py')).read()
+
+
+class BeamSite(unittest.TestCase):
+    def test_vm_legal(self):
+        self.assertEqual(vmcheck.check(SRC, 'step_site'), [])
+        # vm_lint only knows the flight entry point `step`; every other problem must be absent.
+        self.assertEqual([p for p in vm_lint.lint(SRC) if 'def step(telem, mem)' not in p], [])
+
+    def test_empty_and_none_telem(self):
+        for telem in ({}, {'bus_temp_k': None, 'battery_pct': None, 'loop_a_kpa': None, 'health': None}):
+            cmd = vmcheck.run(SRC, 'step_site', telem, {})
+            self.assertTrue(0.0 <= cmd['duty_cycle'] <= 1.5)
+
+    def test_hazard_reflexes(self):
+        cmd = vmcheck.run(SRC, 'step_site', {'sel_latched': True}, {})
+        self.assertTrue(cmd['avionics_power_cycle'])
+        self.assertEqual(cmd['duty_cycle'], 0.0)
+        cmd = vmcheck.run(SRC, 'step_site', {'flare_active': True, 'edac_seu_count': 3}, {})
+        self.assertLessEqual(cmd['duty_cycle'], 0.2)
+        self.assertTrue(cmd['edac_scrub'])
+        cmd = vmcheck.run(SRC, 'step_site', {'in_conjunction': True}, {})
+        self.assertTrue(cmd['evade_conjunction'])
+        cmd = vmcheck.run(SRC, 'step_site', {'collision_risk_pct': 35.0}, {})  # node baseline, no event
+        self.assertFalse(cmd['evade_conjunction'])
+        cmd = vmcheck.run(SRC, 'step_site', {'collision_risk_pct': 60.0}, {})  # above the band
+        self.assertTrue(cmd['evade_conjunction'])
+        mem = {}
+        vmcheck.run(SRC, 'step_site', {'loop_a_kpa': 250.0, 'loop_b_kpa': 250.0}, mem)
+        cmd = vmcheck.run(SRC, 'step_site', {'loop_a_kpa': 230.0, 'loop_b_kpa': 250.0}, mem)
+        self.assertEqual(cmd['coolant_loop'], 'loop_b')
+
+    def test_scenarios_and_seeds(self):
+        for sc in SCENARIOS:
+            for seed in (1, 2, 3):
+                r = run_beam(SRC, sc, 300, seed)
+                s = r['stats']
+                self.assertTrue(r['success'], (sc, seed, r['reason'], s['tmin'], s['tmax']))
+                self.assertLess(s['max_ops'], 1500, (sc, seed))
+                self.assertLess(s['mem_bytes'], 16384)
+                self.assertGreater(s['avg_delivered'], 0.85, (sc, seed))
+        nominal = run_beam(SRC, 'nominal', 300, 1)['stats']['avg_mwh']
+        self.assertGreater(nominal, 2.5)  # 2 SPTs at leo_return, ~2.9 MWh/tick
+
+
+if __name__ == '__main__':
+    unittest.main()
