@@ -1,5 +1,7 @@
 """scripts/profit_watch.py: refuses metered endpoints, never posts, and ranks a fixed snapshot sanely. Offline."""
+import copy
 import os
+import random
 import sys
 import unittest
 
@@ -45,6 +47,72 @@ class ProfitWatchTest(unittest.TestCase):
         self.assertEqual(rep['zero_cost_profitable'][0]['name'], 'accept contract ct-1')   # $9k, $0 cost
         sso = [o for o in rep['opportunities'] if 'sso_polar' in o['name']]
         self.assertTrue(all(o['ev_usd'] < 0 and not o['gate_open'] for o in sso))       # 100% risk never pays
+
+    # ---- infra_value_usd and edge_pess_usd -------------------------------------------------------------------------
+    def snap(self, tick=4900, supply=200.0):
+        s = copy.deepcopy(SNAP)
+        s['tick'] = tick
+        s['macro']['orbital_compute']['tick_world_supply'] = supply
+        s['macro']['zero_g_manufacturing'] = SEC(175_000, 2, 30)
+        s['nodes']['leo_freeflyer'] = {'collision_risk_pct': 60.0, 'orbital_debris_t': 0.0}
+        return s
+
+    def tender_row(self, s, assets, node='leo_return', paid=True):
+        h = pw.History()
+        h.add(s)
+        o = pw.appraise(s, h, 'orbital_compute', node, paid, True)
+        return pw.infra_value(s, h, o, node, paid, True, assets)
+
+    def test_tender_infra_needs_a_flow_kit_that_can_use_it(self):
+        s, kit = self.snap(), {'label': 'compute-lt2', 'node_id': 'leo_return', 'health': 0.87}
+        self.assertGreater(self.tender_row(s, [kit]), pw.TENDER_KIT * pw.APPRAISE)            # savings + own book
+        self.assertEqual(self.tender_row(s, []), 0)                                           # nothing to repair
+        self.assertEqual(self.tender_row(s, [dict(kit, node_id='leo_freeflyer')]), 0)         # kit elsewhere
+        self.assertEqual(self.tender_row(s, [dict(kit, health=0.03)]), 0)                     # a wreck
+        self.assertEqual(self.tender_row(s, [{'label': 'tender-kit-2', 'node_id': 'leo_return'}]), 0)
+        self.assertEqual(self.tender_row(s, [{'label': 'zerog-lifter-1', 'node_id': 'leo_return'}]), 0)
+        self.assertEqual(self.tender_row(self.snap(supply=1e6), [kit]), 0)                    # kit stays stowed: no use
+        self.assertEqual(self.tender_row(self.snap(tick=pw.TICKS_TOTAL), [kit]), 0)           # no time left
+        two = self.tender_row(s, [kit, dict(kit, label='compute-sat-2')])
+        self.assertGreater(two, self.tender_row(s, [kit]))                                    # more users, more value
+
+    def test_infra_monotonic_in_remaining_ticks(self):
+        kit = {'label': 'compute-lt2', 'node_id': 'leo_return', 'health': 0.87}
+        vals = [self.tender_row(self.snap(tick=t), [kit]) for t in range(pw.TICKS_TOTAL, -1, -240)]
+        self.assertEqual(vals, sorted(vals))
+        self.assertGreater(vals[-1], vals[1])
+
+    def test_lifter_stow_value_only_for_a_new_lifter(self):
+        s = self.snap()
+        h = pw.History()
+        h.add(s)
+        rows = {o['name']: o for o in pw.appraisals(s, h, [{'label': 'zerog-lifter-1', 'node_id': 'earth_pad'}])}
+        keep = round(pw.LIFTER_HULL * pw.APPRAISE * pw.STRESS['launch_ok'])
+        self.assertEqual(rows['orbital_compute to leo_return']['infra_value_usd'], keep)
+        self.assertEqual(rows['orbital_compute to leo_return (lifter paid)']['infra_value_usd'], 0)
+        self.assertEqual(rows['rare_metals']['infra_value_usd'], 0)
+        self.assertIsNone(rows['rare_metals']['edge_pess_usd'])
+
+    def test_edge_pess_never_above_mean(self):
+        rng = random.Random(7)
+        for _ in range(300):
+            s = self.snap(tick=rng.randint(0, pw.TICKS_TOTAL), supply=rng.uniform(0, 400))
+            s['macro']['orbital_compute']['base_price_usd'] = rng.uniform(100, 4000)
+            s['macro']['beamed_energy']['tick_world_supply'] = rng.uniform(0, 600)
+            s['nodes']['leo_return']['collision_risk_pct'] = rng.uniform(0, 100)
+            h = pw.History()
+            h.add(s)
+            for o in pw.appraisals(s, h, [{'label': 'beam-kit-pr1', 'node_id': 'leo_return', 'health': 0.9}]):
+                if o['feasible']:
+                    self.assertLessEqual(o['edge_pess_usd'], o['nev_delta_usd'], o['name'])
+                    self.assertGreaterEqual(o['infra_value_usd'], 0, o['name'])
+        # a deploying kit really loses something under stress (not just the clamp)
+        s = self.snap(supply=50.0)
+        h = pw.History()
+        h.add(s)
+        o = pw.appraise(s, h, 'orbital_compute', 'leo_return', True, True)
+        self.assertEqual(o['policy'], 'deploy')
+        self.assertLess(pw.appraise(s, h, 'orbital_compute', 'leo_return', True, True, stress=True), o['nev_delta_usd'] - 1000)
 
 
 if __name__ == '__main__':
