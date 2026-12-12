@@ -20,6 +20,7 @@ import time
 import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spacerace.client import base_url, load_token  # noqa: E402
 
 import requests  # noqa: E402
@@ -116,6 +117,9 @@ def cmd_build(api, a):
 
 
 def cmd_launch(api, a):
+    import preflight
+    if not preflight.run(a.kit, DEST, SITE):
+        sys.exit('preflight FAILED: not launching (docs/LESSONS.md)')
     lifter = f'lifter-{a.tag}'
     api.act([{'kind': 'refuel_assembly', 'assembly_id': lifter,
               'lox_tonnes': FUEL['lox'], 'lch4_tonnes': FUEL['lch4'], 'lh2_tonnes': FUEL['lh2']},
@@ -163,7 +167,7 @@ def main():
     p.add_argument('--tag', default='', help='your initials + a number, e.g. pr1 / ac1 (keeps labels unique)')
     a = p.parse_args()
     if a.phase in ('build', 'launch', 'deploy'):
-        sys.exit('HOLD (Leo, 2026-12-12 12:25 PT): no spending. leo_return is a Kessler debris field '
+        sys.exit('HOLD (Leo, 2026-12-12): no spending. leo_return is a Kessler debris field '
                  '(46 t, 100% collision risk) that destroyed compute-sat-1 and tender-1. Only `status` and '
                  '`repair` run until Leo lifts the hold; see docs/PLAYBOOK.md.')
     if a.phase in ('build', 'launch', 'deploy') and not a.tag:
