@@ -23,6 +23,7 @@ The page refreshes every 10 s. From top to bottom it shows:
 | Recent impacts | the latest collisions and debris strikes game-wide, from the public catalog |
 | Preflight | the launch gate, check by check, for the two pending launches (beam satellite, then tender) |
 | Guard decisions | what the repack guard decided and why (rule id and inputs) |
+| Strategist proposals | Claude's 1-3 ranked next moves with reasons, every 20 ticks; status `proposed` until a human approves on issue #5 |
 | Action receipts, Events | the last 50 of each from the stream |
 
 - `GET /status` is the same data as one JSON document. `GET /logs` is JSON lines, also appended to `logs/ops.jsonl`.
@@ -30,6 +31,8 @@ The page refreshes every 10 s. From top to bottom it shows:
   (stream, whoami, leaderboard, market, catalog), never the metered `/v1/company/state`.
 - The guard, in decide-only mode: `python3 scripts/guard_v2.py --dry`. Its decisions go to `data/guard/log.jsonl` and
   show up on the page and in `/logs` as they are written.
+- The strategist: `python3 -m spacerace.live` (needs `pip install anthropic` and `ANTHROPIC_API_KEY`). It reads the same
+  free endpoints, writes proposals to `data/strategist/proposals.jsonl`, and cannot post an action.
 
 ## 2. What we built
 
@@ -41,10 +44,12 @@ The page refreshes every 10 s. From top to bottom it shows:
 | Preflight gate | `scripts/preflight.py` | Refuses a launch unless the orbit window, ascent twin, site-program stand runs and cash reserve all pass | `scripts/fly.py launch` runs it and obeys it |
 | Repack guard | `scripts/guard_v2.py` | Stows an asset on any of ten triggers (debris, impacts, risk, health, stale data, price, rollback); redeploy is off by default | 18 offline tests (`tests/test_guard_v2.py`); has only run `--dry` so far |
 | Status server | `spacerace/status_server.py` | The page, `/status` and `/logs` above | `tests/test_status_server.py`; run live and on a captured stream |
+| Live strategist | `spacerace/live.py` | Every 20 ticks sends a free-read snapshot (cash, rank, assets, prices, orbit risk, preflight) to Claude and records 1-3 ranked proposals; proposes only | `tests/test_live.py` (HTTP and Claude stubbed); live run at tick 3695 |
+| Tender mission | `scripts/tender_mission.py` | Flies the repair tender step by step, each step gated on its receipts; dry run by default, refuses while the spend hold is on | `tests/test_tender_mission.py` (posts stubbed); dry run only so far |
 | Profit watcher | `scripts/profit_watch.py` | Re-ranks what would pay right now from free data; never posts | `tests/test_profit_watch.py` |
 | Beam satellite design | `scripts/beam_design.py`, `docs/BEAM.md` | Mass, cost, power, thermal and payback for a two-transmitter satellite, from the catalog | reproducible: `python3 scripts/beam_design.py` |
 
-All four `check.py` tracks pass and `python3 -m pytest -q tests` is green on main (97 tests at `20e0409`).
+All four `check.py` tracks pass and `python3 -m pytest -q tests` is green on main (105 tests at `e1b63e5`).
 
 ## 3. The honest scoreboard
 

@@ -36,3 +36,13 @@ the free stream and catalog only and refuses every other endpoint and action kin
 `--execute --ok` flies it step by step (preflight gate, fuel + bind, launch, wait for arrival, scrap the lifter), each
 step gated on its receipts from the free stream. It refuses while `spacerace.HOLD` is on, and it never deploys: the
 tender stays a stowed kit until `guard_v2.py --allow-deploy` (Leo's OK).
+
+## Live strategist (proposals only)
+
+    python3 -m spacerace.live                         # every 20 ticks: free reads -> Claude -> 1-3 ranked proposals
+    python3 -m spacerace.live --once --no-llm         # print the snapshot it would send; no Claude call
+
+Needs `pip install anthropic` and `ANTHROPIC_API_KEY` (model `claude-fable-5-2`). The snapshot is built from free reads
+only (whoami, stream, catalog, `/v1/market/macro`, leaderboard; every other path is refused before the network). Each
+proposal is one JSON line in `data/strategist/proposals.jsonl` with status `proposed`, shown on the status page and in
+`/status` under `strategist`. It never posts an action and never approves one: a human approves on issue #5.
