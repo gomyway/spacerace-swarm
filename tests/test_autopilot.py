@@ -245,6 +245,22 @@ class AutopilotTest(unittest.TestCase):
             self.assertEqual(ran[1][1:], ['scripts/tender_mission.py', '--execute', '--ok', '--build-lifter'])
             self.assertIsNone(leo(snap(tick=3700), state)['choice'])
             self.assertEqual(len(ran), 2)
+            # "build": true in the approval builds once; a launch its preflight refused is retried without a rebuild
+            G['beamed_energy'].update(build=True, kit='beam1', spend_usd=101000, cooldown_ticks=1, max_usd=110000)
+            state, fail = {}, [True]
+            del ran[:]
+
+            def flaky(cmd, **k):
+                ran.append(cmd[2])
+                bad = cmd[2] == 'launch' and bool(fail) and fail.pop()
+                return types.SimpleNamespace(returncode=1 if bad else 0, stderr='preflight FAILED' if bad else '', stdout='')
+
+            with mock.patch.object(ap.subprocess, 'run', flaky):
+                d = leo(snap(), state)
+                self.assertEqual((d['choice']['spend_usd'], d['choice']['mission'][0][2:5]), (101000.0, ['build', '--kit', 'beam1']))
+                self.assertIn('stopped', ap.act(d, state, auto_paid=True))
+                self.assertIn('ran', ap.act(leo(snap(tick=3610), state), state, auto_paid=True))
+            self.assertEqual(ran, ['build', 'launch', 'launch'])
         policy, _ = run(snap(), [LIFTER])
         h = pw.History()
         h.add(snap())

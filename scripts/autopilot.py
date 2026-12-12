@@ -17,7 +17,8 @@ the kit already built, no build step), then the tender. A paid step then needs o
 reads (median risk <= 50 % over 10 reads, debris <= 4 t, 20 quiet ticks), cash after the spend >= CASH_FLOOR,
 MIN_TICKS_LEFT before --score-tick, the cooldown (approvals.json "cooldown_ticks" per step), leo_return, and a
 standing approval. The appraisal gates below are logged as `advisory`. approvals.json may also carry "tag",
-"no_refuel" (beam) and "beam_floor" (the guard's floor for this flight). Each step fires once (state.json `fired`).
+"no_refuel", "kit", "site", "build" + "spend_usd" (beam: which fly.py kit and site program, and whether to build it
+first, once) and "beam_floor" (the guard's floor for this flight). Each step fires once (state.json `fired`).
 Gates for any paid step: NEV appraisal > MIN_EDGE; cash after spend >= CASH_FLOOR; spend <= MAX_SPEND_FRAC of cash;
 NEV drawdown from its peak < DRAWDOWN_STOP (else "defend": no new spend, stow everything exposed); node inside the
 window now (risk <= allowed, debris <= 4 t); one paid step per COOLDOWN ticks.
@@ -101,9 +102,23 @@ def mission_for(step, grant=None):
     if not m or step != 'beamed_energy':
         return m
     g = grant if isinstance(grant, dict) else {}
-    cmd = ['python3', 'scripts/fly.py', 'launch', '--kit', 'beam', '--lifter', 'zerog-lifter-1',
-           '--tag', str(g.get('tag') or 'lb1'), '--dest', LEO_NODE]
-    return [cmd + (['--no-refuel'] if g.get('no_refuel', True) else [])]
+    base = ['--kit', str(g.get('kit') or 'beam'), '--lifter', 'zerog-lifter-1', '--tag', str(g.get('tag') or 'lb1')]
+    launch = ['python3', 'scripts/fly.py', 'launch'] + base + ['--dest', LEO_NODE]
+    # "build": true (a human's choice in approvals.json, for a kit that is not built yet) puts fly.py build in
+    # front; act() runs each command of a step once, so a retried launch never builds a second kit.
+    build = [['python3', 'scripts/fly.py', 'build'] + base] if g.get('build') is True else []
+    return build + [launch + (['--no-refuel'] if g.get('no_refuel', True) else [])]
+
+
+def leo_spend(step, grant=None):
+    """New money a step commits: the tender launch; for the beam $0 (kit, lifter and fuel paid) unless the approval
+    asks for a build, then its "spend_usd" (default: the beam kit's preflight cost)."""
+    g = grant if isinstance(grant, dict) else {}
+    if step == 'beamed_energy' and g.get('build') is True:
+        v = g.get('spend_usd')
+        ok = isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+        return float(v) if ok else float(preflight.COST_USD.get('beam', 190_000))
+    return LEO_SPEND[step]
 
 
 def granted(g, step, cost, tick=None):
@@ -132,7 +147,7 @@ def leo_choice(snap, hist, state, grants_, score_tick, stopped):
     if step is None:
         return None, None, ['every step of the pair has flown']
     grant = (grants_ or {}).get(step) if isinstance((grants_ or {}).get(step), dict) else {}
-    spend, why = LEO_SPEND[step], []
+    spend, why = leo_spend(step, grant), []
     if stopped:
         why.append('data/STOP')
     rows = [r['risk'][LEO_NODE] for r in hist.rows[-preflight.RISK_READS:] if LEO_NODE in r['risk']]
@@ -376,11 +391,15 @@ def act(decision, state, auto_paid):
         site_id = grants()[c['step']].get('site_id', '')
         if not str(site_id).startswith('edge-'):
             return 'proposal (beam approval has no edge-* site_id)'
-        mission = [cmd + ['--site', 'beam_site_v1b', '--site-id', site_id] for cmd in mission]
+        site = str(grants()[c['step']].get('site') or 'beam_site_v1b')
+        mission = [cmd + ['--site', site, '--site-id', site_id] for cmd in mission]
     state['last_paid'] = decision['tick']  # set before running: a crash mid-mission must not retry it next poll
-    state['fired'][c['step']] = {'tick': decision['tick'], 'result': 'running'}
+    done = int((before or {}).get('done', 0))   # commands of this step that already exited 0 (a retry skips them)
+    state['fired'][c['step']] = {'tick': decision['tick'], 'result': 'running', 'done': done}
     save_state(state)
-    for cmd in mission:
+    for i, cmd in enumerate(mission):
+        if i < done:
+            continue
         try:
             r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=900)
             code, err = r.returncode, (r.stderr or '') + (r.stdout or '')[-300:]
@@ -392,6 +411,8 @@ def act(decision, state, auto_paid):
             state['fired'][c['step']]['result'] = 'retry' if refused else 'failed'
             save_state(state)
             return f'stopped: {" ".join(cmd)} -> exit {code}: {err[-300:]}'
+        state['fired'][c['step']]['done'] = i + 1
+        save_state(state)
     state['fired'][c['step']]['result'] = 'ok'
     save_state(state)
     return 'ran ' + ' && '.join(' '.join(cmd) for cmd in mission)
