@@ -68,7 +68,7 @@ class StowRules(unittest.TestCase):
             'R5': [obs(112, [asm(health=0.795)])],
             'R7': [obs(112 + k, [asm(health=h)]) for k, h in enumerate(fall)],
             'R8': [obs(112 + k, [asm(health=None, health_bucket='nominal')]) for k in range(3)],
-            'R9': [obs(112 + k, beam=240.0) for k in range(10)],
+            'R9': [obs(112 + k, beam=170.0) for k in range(10)],
         }
         for rule, seq in cases.items():
             with self.subTest(rule=rule):

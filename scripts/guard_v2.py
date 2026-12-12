@@ -78,7 +78,7 @@ LOCK_PATH = os.path.join(ROOT, 'data', 'guard.lock')
 CFG = {
     'debris_jump_t': 0.5, 'debris_max_t': 4.0, 'risk_median_max': 45.0, 'risk_reads': 10,
     'health_min': 0.80, 'health_min_tender': 0.75, 'repair_below': 0.90, 'slope_max': -0.006, 'slope_ticks': 5,
-    'unknown_ticks': 3, 'stale_ticks': 5, 'price_ticks': 10, 'price_min': {'beam': 250.0, 'compute': 200.0},
+    'unknown_ticks': 3, 'stale_ticks': 5, 'price_ticks': 10, 'price_min': {'beam': 185.0, 'compute': 200.0},  # beam: break-even with a tender at ~25 % risk (PR #18); ~$560 without one
     'restow_window': 40, 'receipt_ticks': 2, 'repack_floor': 0.50, 'wreck_health': 0.05, 'tender_cycle_ticks': 6,
     'wreck_prior_health': 0.30, 'cancel_sends': 5, 'follow_sends': 2, 'stream_pages': 20,
     'deploy_quiet_ticks': 30, 'deploy_debris_max_t': 2.0, 'deploy_risk_median_max': 40.0, 'deploy_dwell_ticks': 30,
