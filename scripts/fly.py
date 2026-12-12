@@ -81,10 +81,10 @@ class Api:
 
 
 def assemblies(api):
-    # FREE: newest telemetry_pulse on the company stream ($0). Do NOT use /v1/company/telemetry here: beyond
+    # FREE: newest telemetry_pulse on the company stream ($0); 64 packets so a busy tick of receipts can't hide it. Do NOT use /v1/company/telemetry here: beyond
     # 2 compact pulls per 16 ticks each call is billed (~$300 each, seen live 2026-12-12 from repeated `status`).
     seq = api.get('/v1/company/whoami').get('stream_latest_seq', 0)
-    pk = api.get(f'/v1/company/stream?after_seq={max(0, seq - 8)}&limit=200').get('packets') or []
+    pk = api.get(f'/v1/company/stream?after_seq={max(0, seq - 64)}&limit=200').get('packets') or []
     pulses = [p for p in pk if p.get('kind') == 'telemetry_pulse']
     a = (pulses[-1]['data'].get('assemblies') if pulses else None) or []
     out = []
