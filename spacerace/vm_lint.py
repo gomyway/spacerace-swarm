@@ -22,8 +22,9 @@ _ALLOWED = (
 _BAD_AUG = (ast.FloorDiv, ast.Mod, ast.Pow)
 
 
-def lint(source):
-    """Return the problems of `source` against the flight VM grammar and limits; [] means OK."""
+def lint(source, entry='step'):
+    """Return the problems of `source` against the flight VM grammar and limits; [] means OK.
+    entry='step_site' lints a site autonomy program (same grammar, different entry point)."""
     problems = []
     if isinstance(source, bytes):
         source = source.decode('utf-8', 'replace')
@@ -65,15 +66,15 @@ def lint(source):
             problems.append(f'line {line}: while/else is not supported')
         elif isinstance(node, ast.Assign) and any(not isinstance(t, (ast.Name, ast.Subscript)) for t in node.targets):
             problems.append(f'line {line}: only name or subscript assignment targets are supported')
-    steps = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'step']
+    steps = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == entry]
     if not steps:
-        problems.append('missing entry point: def step(telem, mem)')
+        problems.append(f'missing entry point: def {entry}(telem, mem)')
     else:
         step = steps[-1]
         if [a.arg for a in step.args.args] != ['telem', 'mem']:
-            problems.append(f'line {step.lineno}: entry point must be def step(telem, mem)')
+            problems.append(f'line {step.lineno}: entry point must be def {entry}(telem, mem)')
         if not any(isinstance(n, ast.Return) and n.value is not None for n in ast.walk(step)):
-            problems.append(f'line {step.lineno}: step() must return a command dict')
+            problems.append(f'line {step.lineno}: {entry}() must return a command dict')
     for n in tree.body:
         if not isinstance(n, (ast.FunctionDef, ast.Import, ast.Assign, ast.Expr)):
             problems.append(f'line {n.lineno}: top level may hold only def, import math and constants')
