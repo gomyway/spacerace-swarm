@@ -9,6 +9,7 @@ A directive's params is either {"actions": [...], "target_tick": n} or the field
 import argparse
 import json
 import logging
+import os
 import threading
 import time
 
@@ -83,6 +84,8 @@ def main(argv=None):
     ap.add_argument('--db', default=stream.DEFAULT_DB)
     ap.add_argument('--no-stream', action='store_true', help='do not run the live stream ingestor')
     args = ap.parse_args(argv)
+    from spacerace.lock import single_instance
+    single_instance("daemon", os.path.dirname(args.db) or ".")  # one watcher (docs/DESIGN.md section 5)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s %(message)s')
     from spacerace.client import Client
     client = Client()
