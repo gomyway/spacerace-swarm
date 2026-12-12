@@ -45,7 +45,8 @@ def _retry_after(resp, default=1.0):
 
 
 class Client:
-    def __init__(self, token=None, url=None, session=None, sleep=time.sleep, max_retries=5, timeout=15.0):
+    def __init__(self, token=None, url=None, session=None, sleep=time.sleep, max_retries=5, timeout=15.0,
+                 allow_metered=False, allow_paid=False):
         self._token = token if token is not None else load_token()
         self.url = (url or base_url()).rstrip('/')
         if session is None:
@@ -55,12 +56,15 @@ class Client:
         self._sleep = sleep
         self.max_retries = max_retries
         self.timeout = timeout
+        self.allow_metered, self.allow_paid = allow_metered, allow_paid  # spacerace/policy.py: off by default
 
     def __repr__(self):
         return f'Client(url={self.url!r})'
 
     def request(self, method, path, params=None, json=None):
-        """Returns (http_status, body); body is the decoded JSON or None."""
+        """Returns (http_status, body); body is the decoded JSON or None. Every request passes spacerace.policy first."""
+        from spacerace import policy
+        policy.check_request(method, path, json, self.allow_metered, self.allow_paid)
         headers = {'Authorization': f'Bearer {self._token}', 'Accept': 'application/json'}
         for attempt in range(self.max_retries + 1):
             resp = self._session.request(method, self.url + path, params=params, json=json,
