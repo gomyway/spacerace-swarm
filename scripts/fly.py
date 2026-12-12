@@ -35,12 +35,25 @@ FUEL = {'lox': 414.0, 'lch4': 90.2, 'lh2': 15.7}   # tank cap 520 t; 522 t is re
 KITS = {                            # blueprint already registered on our company
     'compute': 'bp-37404',          # frame_orbital, compute_cluster, 3 solar, battery, 2 radiator (11.9 t)
     'tender': 'bp-37900',           # frame_orbital, fabricator, 2 solar, radiator, battery (11.2 t): $0 repairs
+    'beam': 'bp-39495',             # frame_orbital, 2 solar_power_transmitter, 2 radiator, 1 solar_array (13.45 t)
 }
-SPARE_T = {'compute': 1.5, 'tender': 2.2}   # lifter carries 13.5 t: fill the rest with structural_parts for tender-1
+SPARE_T = {'compute': 1.5, 'tender': 2.2, 'beam': 0.0}   # lifter carries 13.5 t: fill the rest with structural_parts for tender-1
+
+
+SITE_BY_KIT = {'beam': 'beam_site_v1'}   # Alan: compute_site_v2 would evade forever at leo_return's risk floor
+
+
+def site_for(kit):
+    return SITE_BY_KIT.get(kit, SITE)
+
+
+def lifter_of(a):
+    return a.lifter or f'lifter-{a.tag}'
 
 
 class Api:
-    def __init__(self):
+    def __init__(self, dry=False):
+        self.dry = dry
         self.url = base_url()
         self.h = {'Authorization': f'Bearer {load_token()}', 'Content-Type': 'application/json'}
 
@@ -56,6 +69,11 @@ class Api:
 
     def act(self, actions, label):
         """Queue a batch, then wait for one action_receipt per action on the company stream."""
+        if self.dry:
+            print(f'DRY RUN {label}: nothing sent')
+            for x in actions:
+                print('   ' + json.dumps(x))
+            return [{'ok': True, 'summary': 'dry run'} for _ in actions]
         seq = self.get('/v1/company/whoami').get('stream_latest_seq', 0)
         key = f'ancientscience-{label}-{uuid.uuid4().hex[:8]}'
         print(f'-> {label}: {len(actions)} action(s)')
@@ -111,29 +129,36 @@ def cmd_status(api, a):
 
 
 def cmd_build(api, a):
-    acts = [{'kind': 'build_assembly', 'blueprint_id': LIFTER_BP, 'node_id': HOME_PAD, 'label': f'lifter-{a.tag}'},
-            {'kind': 'build_assembly', 'blueprint_id': KITS[a.kit], 'node_id': HOME_PAD, 'packed': True,
-             'label': f'{a.kit}-kit-{a.tag}'}]
-    acts += [{'kind': 'spot_trade', 'node_id': 'earth', 'commodity': c, 'delta_tonnes': t} for c, t in FUEL.items()]
-    acts += [{'kind': 'spot_trade', 'node_id': 'earth', 'commodity': 'lox', 'delta_tonnes': 3.0}]  # launch top-off reserve
-    acts += [{'kind': 'spot_trade', 'node_id': 'earth', 'commodity': 'structural_parts', 'delta_tonnes': SPARE_T[a.kit]}]
+    kit = {'kind': 'build_assembly', 'blueprint_id': KITS[a.kit], 'node_id': HOME_PAD, 'packed': True,
+           'label': f'{a.kit}-kit-{a.tag}'}
+    if a.lifter:   # reuse a lifter already on the pad with its fuel already in stock: build the kit only
+        acts = [kit]
+    else:
+        acts = [{'kind': 'build_assembly', 'blueprint_id': LIFTER_BP, 'node_id': HOME_PAD, 'label': f'lifter-{a.tag}'}, kit]
+        acts += [{'kind': 'spot_trade', 'node_id': 'earth', 'commodity': c, 'delta_tonnes': t} for c, t in FUEL.items()]
+        acts += [{'kind': 'spot_trade', 'node_id': 'earth', 'commodity': 'lox', 'delta_tonnes': 3.0}]  # launch top-off reserve
+    if SPARE_T[a.kit] > 0:
+        acts += [{'kind': 'spot_trade', 'node_id': 'earth', 'commodity': 'structural_parts', 'delta_tonnes': SPARE_T[a.kit]}]
     api.act(acts, f'build-{a.tag}')
 
 
 def cmd_launch(api, a):
     import preflight
-    if not preflight.run(a.kit, DEST, SITE):
+    site = site_for(a.kit)
+    ok = preflight.run(a.kit, DEST, site, reads=1 if api.dry else preflight.RISK_READS)
+    if not ok and not api.dry:
         sys.exit('preflight FAILED: not launching (docs/LESSONS.md)')
-    lifter = f'lifter-{a.tag}'
+    lifter = lifter_of(a)
     api.act([{'kind': 'refuel_assembly', 'assembly_id': lifter,
               'lox_tonnes': FUEL['lox'], 'lch4_tonnes': FUEL['lch4'], 'lh2_tonnes': FUEL['lh2']},
              {'kind': 'bind_flight_software', 'assembly_id': lifter, 'phase': 'ascent', 'program_id': ASCENT},
-             {'kind': 'bind_site_autonomy', 'assembly_id': lifter, 'program_id': SITE}], f'fuelbind-{a.tag}')
+             {'kind': 'bind_site_autonomy', 'assembly_id': lifter, 'program_id': site}], f'fuelbind-{a.tag}')
     for attempt in range(8):
-        r = api.act([{'kind': 'launch_transit', 'assembly_id': lifter, 'destination_node': DEST,
-                      'launch_azimuth_deg': AZIMUTH, 'kits': [f'{a.kit}-kit-{a.tag}'], 'cargo': {'structural_parts': SPARE_T[a.kit]},
-                      'weather_override': False}],
-                    f'launch-{a.tag}-{attempt}')
+        launch = {'kind': 'launch_transit', 'assembly_id': lifter, 'destination_node': DEST,
+                  'launch_azimuth_deg': AZIMUTH, 'kits': [f'{a.kit}-kit-{a.tag}'], 'weather_override': False}
+        if SPARE_T[a.kit] > 0:   # the 13.45 t beam kit leaves no room for spares
+            launch['cargo'] = {'structural_parts': SPARE_T[a.kit]}
+        r = api.act([launch], f'launch-{a.tag}-{attempt}')
         s = (r[0].get('summary') if r else '') or ''
         if r and r[0].get('ok'):
             print('launched; run `deploy` once the arrival event shows (a few ticks).')
@@ -150,9 +175,17 @@ def cmd_launch(api, a):
 
 
 def cmd_deploy(api, a):
-    api.act([{'kind': 'deploy_kit', 'kit_id': f'{a.kit}-kit-{a.tag}', 'label': f'{a.kit}-{a.tag}'}], f'deploy-{a.tag}')
-    api.act([{'kind': 'bind_site_autonomy', 'assembly_id': f'{a.kit}-{a.tag}', 'program_id': SITE}], f'site-{a.tag}')
-    cmd_repair(api, a)
+    # One batch: unpack and bind together, so the satellite never spends a tick without a site program.
+    api.act([{'kind': 'deploy_kit', 'kit_id': f'{a.kit}-kit-{a.tag}', 'label': f'{a.kit}-{a.tag}'},
+             {'kind': 'bind_site_autonomy', 'assembly_id': f'{a.kit}-{a.tag}', 'program_id': site_for(a.kit)}],
+            f'deploy-{a.tag}')
+    if not api.dry:
+        cmd_repair(api, a)
+
+
+def cmd_scrap(api, a):
+    # A spent lifter left in orbit becomes a wreck and then debris; scrap it as soon as the kit is off it.
+    api.act([{'kind': 'scrap_assembly', 'assembly_id': lifter_of(a)}], f'scrap-{a.tag}')
 
 
 def cmd_repair(api, a):
@@ -166,19 +199,21 @@ def cmd_repair(api, a):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('phase', choices=['status', 'build', 'launch', 'deploy', 'repair'])
+    p.add_argument('phase', choices=['status', 'build', 'launch', 'deploy', 'scrap', 'repair'])
     p.add_argument('--kit', choices=sorted(KITS), default='compute')
     p.add_argument('--tag', default='', help='your initials + a number, e.g. pr1 / ac1 (keeps labels unique)')
+    p.add_argument('--lifter', default='', help='label of a lifter already on the pad (e.g. zerog-lifter-1): build the kit only')
+    p.add_argument('--dry', action='store_true', help='print every batch and send nothing')
     a = p.parse_args()
     import spacerace
-    if a.phase in ('build', 'launch', 'deploy') and spacerace.HOLD:
+    if a.phase in ('build', 'launch', 'deploy', 'scrap') and spacerace.HOLD and not a.dry:
         sys.exit('HOLD (Leo, 2026-12-12): no spending. leo_return is a Kessler debris field '
                  '(46 t, 100% collision risk) that destroyed compute-sat-1 and tender-1. Only `status` and '
                  '`repair` run until Leo lifts the hold; see docs/PLAYBOOK.md.')
-    if a.phase in ('build', 'launch', 'deploy') and not a.tag:
-        p.error('--tag is required for build/launch/deploy (e.g. --tag pr1)')
+    if a.phase in ('build', 'launch', 'deploy', 'scrap') and not a.tag:
+        p.error('--tag is required for build/launch/deploy/scrap (e.g. --tag pr1)')
     {'status': cmd_status, 'build': cmd_build, 'launch': cmd_launch,
-     'deploy': cmd_deploy, 'repair': cmd_repair}[a.phase](Api(), a)
+     'deploy': cmd_deploy, 'scrap': cmd_scrap, 'repair': cmd_repair}[a.phase](Api(dry=a.dry), a)
 
 
 if __name__ == '__main__':
