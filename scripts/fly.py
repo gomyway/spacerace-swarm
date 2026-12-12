@@ -52,6 +52,9 @@ KITS = {                            # blueprint already registered on our compan
     'tender': 'bp-37900',           # frame_orbital, fabricator, 2 solar, radiator, battery (11.2 t): $0 repairs
     'beam': 'bp-39495',             # frame_orbital, 2 solar_power_transmitter, 2 radiator, 1 solar_array (13.45 t)
 }
+# After the 15:00 code freeze the beam blueprint is switched by env only (bp-39495 is vacuum-only, build refused on Earth):
+if os.environ.get('SPACERACE_BEAM_BP', '').strip():
+    KITS['beam'] = os.environ['SPACERACE_BEAM_BP'].strip()
 SPARE_T = {'compute': 1.5, 'tender': 2.2, 'beam': 0.0}   # lifter carries 13.5 t: fill the rest with structural_parts for tender-1
 
 
@@ -163,7 +166,10 @@ def cmd_build(api, a):
         acts += [{'kind': 'spot_trade', 'node_id': 'earth', 'commodity': 'lox', 'delta_tonnes': 3.0}]  # launch top-off reserve
     if SPARE_T[a.kit] > 0:
         acts += [{'kind': 'spot_trade', 'node_id': 'earth', 'commodity': 'structural_parts', 'delta_tonnes': SPARE_T[a.kit]}]
-    api.act(acts, f'build-{a.tag}')
+    r = api.act(acts, f'build-{a.tag}')
+    bad = [x.get('summary') for x in r or [] if not x.get('ok')]
+    if bad or len(r or []) < len(acts):   # a refused or missing receipt: never let a caller go on to launch a kit that is not there
+        sys.exit(f'build NOT confirmed ({bad or "receipt missing"}): nothing to launch')
 
 
 def cmd_refuel(api, a):
