@@ -45,6 +45,12 @@ class TestComputeSite(unittest.TestCase):
         out = step({'bus_temp_k': 300.0})
         self.assertEqual((out['coolant_loop'], out['auto_repair'], out['priority']), (3, True, 1))
 
+    def test_cryocooler_keeps_propellant(self):
+        # v1e ladder: the climb hydrolox must not reach the 285 kPa relief vent, on every path incl. SEL early return
+        for kpa, kw in ((200.0, 0.0), (250.0, 4.0), (280.0, 8.0), (300.0, 12.0)):
+            self.assertEqual(step({'lh2_ullage_kpa': kpa})['cryocooler_kw'], kw)
+        self.assertEqual(step({'lox_ullage_kpa': 300.0, 'sel_latched': True})['cryocooler_kw'], 12.0)
+
     def test_coolant_leak_isolation(self):
         # live alert on lifter-2: Loop-A leak 15.6 kPa/tick, advice coolant_loop=2. Stateless: no latch to strand on.
         mem = {}

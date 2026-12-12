@@ -30,7 +30,21 @@ R_E = 6371.0
 G0 = 9.80665
 LEO, LEO_ALT_KM = 'leo_return', 400.0
 MEO, MEO_ALT_KM = 'meo_ring', 20200.0
-PLANE_CHANGE_DEG = 3.4      # 51.6 -> 55.0 deg, done at apoapsis
+# Orbit planes from GET /v1/catalog orbital_elements (inc_deg, lon_asc_node_deg). The RAANs differ too (112 vs 45 deg),
+# so the plane change is the angle between the orbit normals, ~52.6 deg, not the 3.4 deg inclination difference.
+# Pure Kepler (physics.md section 3): no J2 drift, so this gap does not close with waiting.
+LEO_PLANE, MEO_PLANE = (51.64, 112.0), (55.0, 45.0)
+
+
+def plane_angle_deg(p1=LEO_PLANE, p2=MEO_PLANE):
+    def normal(inc, raan):
+        i, o = math.radians(inc), math.radians(raan)
+        return (math.sin(i) * math.sin(o), -math.sin(i) * math.cos(o), math.cos(i))
+    dot = sum(x * y for x, y in zip(normal(*p1), normal(*p2)))
+    return math.degrees(math.acos(max(-1.0, min(1.0, dot))))
+
+
+PLANE_CHANGE_DEG = plane_angle_deg()   # ~52.6 deg, done at apoapsis
 ISP_S = 450.0               # catalog 'thruster'
 SAT_DRY_T = 9.5
 BLUEPRINT = 'bp-38289'      # ancientscience-meo-compute-1 (registered, $0)
@@ -58,6 +72,14 @@ def hohmann(h1_km=LEO_ALT_KM, h2_km=MEO_ALT_KM, plane_deg=PLANE_CHANGE_DEG):
 
 def prop_needed_t(dv_ms, dry_t=SAT_DRY_T, isp_s=ISP_S):
     return dry_t * (math.exp(dv_ms / (isp_s * G0)) - 1.0)
+
+
+def feasible():
+    """(ok, need_t): the climb's textbook fuel x MARGIN must fit the satellite tank.
+    ponytail: Hohmann + plane change at apoapsis, not the server's Lambert (which scored ~5.3 km/s at its best
+    window); swap in a Lambert scan over catalog elements before relying on a near-margin pass."""
+    need = prop_needed_t(hohmann()[0]) * MARGIN
+    return need <= SAT_TANK_T, need
 
 
 def batches():
@@ -94,7 +116,9 @@ def main():
     a = p.parse_args()
     dv, tof = hohmann()
     need = prop_needed_t(dv)
-    print(f'transfer {LEO} -> {MEO}: dv {dv:.0f} m/s, tof {tof:.3f} h, satellite fuel {need:.1f} t '
+    ok, _ = feasible()
+    print(('' if ok else 'INFEASIBLE: the fuel needed exceeds the satellite tank; every paid phase refuses.\n') +
+          f'plane change {PLANE_CHANGE_DEG:.1f} deg; transfer {LEO} -> {MEO}: dv {dv:.0f} m/s, tof {tof:.3f} h, satellite fuel {need:.1f} t '
           f'(carry {min(need * MARGIN, SAT_TANK_T):.1f} t, capped at the 12 t thruster rating; real lifters arrived with\n'
           f'12.2-13.9 t and LOST ~0.04 t/tick to boil-off at leo_return: run `handoff` the moment `arrived` shows)')
     b = batches()
@@ -106,19 +130,32 @@ def main():
     if a.phase == 'plan' or not a.execute:
         print('\nDRY RUN: nothing sent.')
         return
+    import spacerace
+    if spacerace.HOLD:
+        sys.exit('refusing: HOLD (Leo, issue #5) is on. Nothing sent.')
     if not a.ok:
         sys.exit('refusing: --execute needs --ok "<who approved on issue #5, comment link>"')
+    ok, need = feasible()
+    if not ok and a.phase in ('build', 'launch', 'handoff', 'climb'):
+        sys.exit(f'refusing: climb needs {need:.1f} t with margin but the satellite holds {SAT_TANK_T} t. Nothing sent.')
     import fly
     import preflight
-    if a.phase == 'launch' and not preflight.run('compute', MEO, SITE):
-        sys.exit('preflight FAILED: not launching (docs/LESSONS.md)')
+    if a.phase in ('build', 'launch'):
+        cat = preflight._catalog()
+        if not preflight.run('compute', MEO, SITE, catalog=cat):
+            sys.exit('preflight FAILED for meo_ring: nothing sent (docs/LESSONS.md)')
+        stop = preflight.check_destination(cat, LEO)[:2]   # the satellite waits at leo_return for handoff
+        if not all(passed for _, passed, _ in stop):
+            sys.exit(f'refusing: the {LEO} stop fails the risk/debris gate: {stop}')
     key, acts = b[a.phase]
     if a.attempt > 1:
         key = f'{key}-try{a.attempt}'   # same key is deduplicated by the server; a new try needs a new key
     api = fly.Api()
     seq = api.get('/v1/company/whoami').get('stream_latest_seq', 0)
     print(f'-> {a.phase} approved by: {a.ok}')
-    api.post('/v1/company/actions', {'idempotency_key': key, 'actions': acts})
+    r = api.post('/v1/company/actions', {'idempotency_key': key, 'actions': acts})
+    if isinstance(r, dict) and r.get('deduplicated'):
+        sys.exit(f'server says {key} was already used: nothing new queued. Check receipts; bump --attempt only if it was refused.')
     import asyncio
     asyncio.run(api._receipts(len(acts), seq))
 
