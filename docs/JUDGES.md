@@ -54,12 +54,14 @@ All four `check.py` tracks pass and `python3 -m pytest -q tests` is green on mai
 ## 3. The honest scoreboard
 
 Live read at **tick 3559** (free endpoints): cash **$2,003,915**, NEV **$2,501,958**, rank **58 of 72**.
-We started with $4.0M. One lifter is on the pad; nothing of ours is active in orbit.
+We started with $4.0M in cash (`docs/LESSONS.md`). One lifter is on the pad; nothing of ours is active in orbit.
 
 - **What worked:** every ascent we flew reached orbit (`rud_count` 0), and compute-sat-1 earned **$246,716** selling
   orbital compute.
 - **What we lost, and why** (`docs/LESSONS.md` has every row):
   - About $118k in fees for polling the metered `/v1/company/state` in a loop.
+  - A smaller leak of the same kind: `fly.py status` pulled the metered `/v1/company/telemetry` (about $300 a pull);
+    fixed in PR #4 by reading the free stream instead.
   - `leo_return` turned into a debris field. compute-sat-1 overheated into a wreck; the repair tender arrived one
     tick too late and was later shattered too. We then flew satellite #2 into the same orbit and had to pack it away.
 - **What changed because of it:**
