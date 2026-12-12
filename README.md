@@ -1,5 +1,7 @@
 # ancientscience Space Race MVP
 
+**Judges: start with [docs/JUDGES.md](docs/JUDGES.md)** (what we built, how to see it live, the honest scoreboard).
+
 Contract: CONTRACTS.md. Oracle: `python3 check.py --track infra|gnc|agents|economy`.
 
 Run on a Mac (token in `SPACERACE_API_TOKEN` or `~/.spacerace_team_token`; DB at `./data/spacerace.sqlite`):
