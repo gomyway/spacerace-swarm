@@ -33,7 +33,11 @@ class LiveStrategistTest(unittest.TestCase):
             return 200, docs[path]
         self.get = get
         self.out = os.path.join(tempfile.mkdtemp(), 'strategist', 'proposals.jsonl')
+        self.notes = os.path.join(os.path.dirname(os.path.dirname(self.out)), 'notes.txt')
+        with open(self.notes, 'w') as f:
+            f.write('beam_site_v1 failed two stands on the instruction budget')
         self.args = argparse.Namespace(every_ticks=20, once=True, no_llm=False, out=self.out, model=live.MODEL,
+                                       notes=self.notes,
                                        max_tokens=live.MAX_TOKENS, poll_s=0)
 
     def llm(self, reply):
@@ -62,6 +66,7 @@ class LiveStrategistTest(unittest.TestCase):
         snap = json.loads(self.prompts[0].split('\n')[1])
         self.assertEqual((snap['cash_usd'], snap['rank'], snap['pending_launches'][0]['kit']), (3457690.35, 7, 'beam'))
         self.assertIn('leo_return', snap['nodes'])
+        self.assertIn('beam_site_v1 failed two stands on the instruction budget', self.prompts[0])
         # the status server shows the same lines, still only as proposals
         col = ss.Collector(source='test')
         self.assertEqual(col.tail_strategist(self.out), 3)
