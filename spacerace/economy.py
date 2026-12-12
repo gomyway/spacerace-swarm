@@ -23,13 +23,18 @@ PROPELLANT_PHYSICS = {
     'kerolox': {'fuel_commodity': 'rp1', 'lox_frac': 0.72},
 }
 
-# Used only when the catalog carries no entry for the blueprint (the 2026-12-12 v1 capture has none).
-# Starter lifter stage tanks: a methalox booster as in /docs/actions section 3 StageSpec (410 t) and a
-# hydrolox upper stage sized to the quickstart order (415 t LOX, 91 t LCH4, 16 t LH2).
-FALLBACK_STAGES = {
+# Module list of bp_starter_lifter_mk1 per stage (register_blueprint shape: module kinds). The
+# 2026-12-12 v1 catalog carries the module stats but no blueprint entry, so this list names the
+# modules and every tonne comes from catalog['modules'][kind].propellant_capacity_t. On that capture:
+# S1 methalox frame_launcher 140 + 3 x heavy_booster 90 = 410 t (the /docs/actions section 3
+# StageSpec); S2 hydrolox 2 x propellant_tank 54 + cargo_bay 10 = 118 t. With the catalog lox_frac
+# that is ~421 t LOX, 90 t LCH4, 17 t LH2, the quickstart order (415 / 91 / 16) to within +10 percent.
+STARTER_LIFTER_STAGES = {
     'bp_starter_lifter_mk1': [
-        {'name': 'S1', 'propellant': 'methalox', 'propellant_mass_t': 410.0},
-        {'name': 'S2', 'propellant': 'hydrolox', 'propellant_mass_t': 110.5},
+        {'name': 'S1', 'propellant': 'methalox',
+         'modules': ['frame_launcher', 'heavy_booster', 'heavy_booster', 'heavy_booster']},
+        {'name': 'S2', 'propellant': 'hydrolox',
+         'modules': ['propellant_tank', 'propellant_tank', 'cargo_bay']},
     ],
 }
 
@@ -58,17 +63,36 @@ def _physics(catalog, propellant):
     return PROPELLANT_PHYSICS[propellant]
 
 
+def module_tank_capacity(catalog, module_kinds) -> float:
+    """Sum of catalog['modules'][kind].propellant_capacity_t over the listed module kinds."""
+    caps = {m.get('kind'): float(m.get('propellant_capacity_t') or 0.0) for m in catalog.get('modules') or []}
+    missing = sorted(set(module_kinds) - set(caps))
+    if missing:
+        raise KeyError(f'catalog has no module kind {missing}')
+    return sum(caps[k] for k in module_kinds)
+
+
+def _stage_mass(catalog, stage):
+    if 'propellant_mass_t' in stage:
+        return float(stage['propellant_mass_t'])
+    return module_tank_capacity(catalog, stage['modules'])
+
+
 def tank_needs(catalog, blueprint_id='bp_starter_lifter_mk1') -> dict:
-    """Tonnes of each commodity that fill the blueprint's tanks: {commodity: tonnes}."""
+    """Tonnes of each commodity that fill the blueprint's tanks: {commodity: tonnes}.
+
+    A blueprint entry in the catalog wins; otherwise the stage module list above is priced against
+    the catalog module tank capacities, so a changed catalog changes the order.
+    """
     bp = _find_blueprint(catalog, blueprint_id)
     if bp is not None and isinstance(bp.get('tanks'), dict):
         return {c: float(t) for c, t in bp['tanks'].items() if float(t) > 0}
-    stages = bp['stages'] if bp is not None else FALLBACK_STAGES.get(blueprint_id)
+    stages = bp['stages'] if bp is not None else STARTER_LIFTER_STAGES.get(blueprint_id)
     if not stages:
         raise KeyError(f'no tank data for blueprint {blueprint_id}')
     needs = {}
     for st in stages:
-        mass = float(st['propellant_mass_t'])
+        mass = _stage_mass(catalog, st)
         phys = _physics(catalog, st['propellant'])
         lox = mass * phys['lox_frac']
         if lox > 0:
