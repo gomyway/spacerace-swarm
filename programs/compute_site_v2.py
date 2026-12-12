@@ -9,6 +9,7 @@ KI = 0.01          # duty per K per tick; stable for plant gains up to ~200 K pe
 MAX_DUTY = 1.0     # overclock to 1.5 is legal but has never flown: raise only after a stand run
 RESERVE = 0.30     # battery fraction kept through a night
 EVADE_RISK_PCT = 45.0  # above leo_return's 23-45 % background band; > 5 % meant evading forever at half duty
+EVADE_DEBRIS_T = 4.0   # debris field at the node (Alan's window / guard R3): the kessler_debris stand struck twice at 38-45 % risk with 16-19 t
 LEAK_GAP = 10.0    # kPa: a loop this far below the other is leaking -> isolate onto the other
 
 
@@ -56,7 +57,7 @@ def step_site(telem, mem):
     seu = num(telem, 'edac_seu_count', 0.0)
     if seu >= 10.0 or (safe and seu >= 2.0):
         cmd['edac_scrub'] = True
-    evade = flag(telem, 'in_conjunction') or num(telem, 'collision_risk_pct', 0.0) > EVADE_RISK_PCT
+    evade = flag(telem, 'in_conjunction') or num(telem, 'collision_risk_pct', 0.0) > EVADE_RISK_PCT or num(telem, 'orbital_debris_t', 0.0) > EVADE_DEBRIS_T
     if evade:
         cmd['evade_conjunction'] = True
 

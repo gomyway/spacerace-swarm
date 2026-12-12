@@ -144,9 +144,109 @@
       "fee_usd": 750,
       "notes": "run by Leo's agent 2026-12-12; thermal throttle held duty 0.30 (bus 338-350 K): legitimate, low output"
     },
-    {"program": "beam_site_v1", "scenario": "kessler_debris", "seed": 42, "survived": true, "final_health": 1.0, "min_health": 0.86, "overheat_ticks": 0, "brownout_ticks": 0, "avg_duty": 0.56, "fee_usd": 750, "commit": "6604a99", "known_bug": "VM fault on the real server: step_site exceeded the 2,400 ops/tick site budget on 44 of 72 ticks (line 143), so actuators latched, evade_conjunction was not applied and the stand logged a debris_strike (-14% health) about every 5 ticks; min health 0.86. final_health 1.0 is misleading", "notes": "run by Pramod's session 2026-12-12 ~13:30 PT, Leo's task #6 on issue #5; bus 274-288 K"},
-    {"program": "beam_site_v1", "scenario": "orbital_conjunction", "seed": 42, "survived": true, "final_health": 1.0, "min_health": 0.86, "overheat_ticks": 0, "brownout_ticks": 0, "avg_duty": 0.56, "fee_usd": 750, "commit": "6604a99", "known_bug": "VM fault on the real server: step_site exceeded the 2,400 ops/tick site budget on 44 of 72 ticks (line 143), so actuators latched, evade_conjunction was not applied and the stand logged a debris_strike (-14% health) about every 5 ticks; min health 0.86. final_health 1.0 is misleading", "notes": "run by Pramod's session 2026-12-12 ~13:30 PT, Leo's task #6 on issue #5; bus 274-288 K"},
-    {"program": "beam_site_v1", "scenario": "cme_storm", "seed": 42, "survived": true, "final_health": 0.98, "min_health": 0.98, "overheat_ticks": 0, "brownout_ticks": 0, "avg_duty": 0.43, "fee_usd": 750, "commit": "6604a99", "notes": "run by Pramod's session 2026-12-12 ~13:30 PT, Leo's task #6 on issue #5; bus 251-288 K"},
-    {"program": "beam_site_v1", "scenario": "high_heat", "seed": 42, "survived": true, "final_health": 1.0, "min_health": 1.0, "overheat_ticks": 0, "brownout_ticks": 0, "avg_duty": 0.0, "fee_usd": 750, "commit": "6604a99", "known_bug": "duty_cycle 0.0 for all 72 ticks (bus 338 K flat, env 385 K): survived by not beaming, not valid evidence of operation in heat", "notes": "run by Pramod's session 2026-12-12 ~13:30 PT, Leo's task #6 on issue #5; bus 338-338 K"}
+    {
+      "program": "beam_site_v1",
+      "scenario": "kessler_debris",
+      "seed": 42,
+      "survived": true,
+      "final_health": 1.0,
+      "min_health": 0.86,
+      "overheat_ticks": 0,
+      "brownout_ticks": 0,
+      "avg_duty": 0.56,
+      "fee_usd": 750,
+      "commit": "6604a99",
+      "known_bug": "VM fault on the real server: step_site exceeded the 2,400 ops/tick site budget on 44 of 72 ticks (line 143), so actuators latched, evade_conjunction was not applied and the stand logged a debris_strike (-14% health) about every 5 ticks; min health 0.86. final_health 1.0 is misleading",
+      "notes": "run by Pramod's session 2026-12-12 ~13:30 PT, Leo's task #6 on issue #5; bus 274-288 K"
+    },
+    {
+      "program": "beam_site_v1",
+      "scenario": "orbital_conjunction",
+      "seed": 42,
+      "survived": true,
+      "final_health": 1.0,
+      "min_health": 0.86,
+      "overheat_ticks": 0,
+      "brownout_ticks": 0,
+      "avg_duty": 0.56,
+      "fee_usd": 750,
+      "commit": "6604a99",
+      "known_bug": "VM fault on the real server: step_site exceeded the 2,400 ops/tick site budget on 44 of 72 ticks (line 143), so actuators latched, evade_conjunction was not applied and the stand logged a debris_strike (-14% health) about every 5 ticks; min health 0.86. final_health 1.0 is misleading",
+      "notes": "run by Pramod's session 2026-12-12 ~13:30 PT, Leo's task #6 on issue #5; bus 274-288 K"
+    },
+    {
+      "program": "beam_site_v1",
+      "scenario": "cme_storm",
+      "seed": 42,
+      "survived": true,
+      "final_health": 0.98,
+      "min_health": 0.98,
+      "overheat_ticks": 0,
+      "brownout_ticks": 0,
+      "avg_duty": 0.43,
+      "fee_usd": 750,
+      "commit": "6604a99",
+      "notes": "run by Pramod's session 2026-12-12 ~13:30 PT, Leo's task #6 on issue #5; bus 251-288 K"
+    },
+    {
+      "program": "beam_site_v1",
+      "scenario": "high_heat",
+      "seed": 42,
+      "survived": true,
+      "final_health": 1.0,
+      "min_health": 1.0,
+      "overheat_ticks": 0,
+      "brownout_ticks": 0,
+      "avg_duty": 0.0,
+      "fee_usd": 750,
+      "commit": "6604a99",
+      "known_bug": "duty_cycle 0.0 for all 72 ticks (bus 338 K flat, env 385 K): survived by not beaming, not valid evidence of operation in heat",
+      "notes": "run by Pramod's session 2026-12-12 ~13:30 PT, Leo's task #6 on issue #5; bus 338-338 K"
+    },
+    {
+      "program": "compute_site_v2",
+      "scenario": "kessler_debris",
+      "seed": 42,
+      "survived": true,
+      "final_health": 1.0,
+      "overheat_ticks": 0,
+      "brownout_ticks": 0,
+      "fee_usd": 750,
+      "known_bug": true,
+      "notes": "Leo's agent 2026-12-12 BEFORE the debris-evade fix: evade only above 45% risk -> two debris_strike hits at 38-45% risk / 16-19 t (min health 0.86). Fails the gate; superseded by the next row."
+    },
+    {
+      "program": "compute_site_v2",
+      "scenario": "kessler_debris",
+      "seed": 42,
+      "survived": true,
+      "final_health": 1.0,
+      "overheat_ticks": 0,
+      "brownout_ticks": 0,
+      "fee_usd": 750,
+      "notes": "Leo's agent 2026-12-12 with EVADE_DEBRIS_T 4.0: evades from tick 0 in the 16 t field, no strikes, min health 1.0, duty 0.17 while evading."
+    },
+    {
+      "program": "compute_site_v2",
+      "scenario": "orbital_conjunction",
+      "seed": 42,
+      "survived": true,
+      "final_health": 1.0,
+      "overheat_ticks": 0,
+      "brownout_ticks": 0,
+      "fee_usd": 750,
+      "notes": "Leo's agent 2026-12-12 (debris-evade fix c9b9953): min health 1.0, duty 0.17, no vm_fault"
+    },
+    {
+      "program": "compute_site_v2",
+      "scenario": "cme_storm",
+      "seed": 42,
+      "survived": true,
+      "final_health": 0.996,
+      "overheat_ticks": 0,
+      "brownout_ticks": 0,
+      "fee_usd": 750,
+      "notes": "Leo's agent 2026-12-12 (debris-evade fix c9b9953): min health 0.995, duty 0.38, no vm_fault"
+    }
   ]
 }
