@@ -21,6 +21,7 @@ bottom are enforced in code by `scripts/preflight.py`, which `scripts/fly.py lau
 | 1636 | Tender shattered (40% health: too low to repack, no avionics to repair) | — | Repack (`repack_assembly`, needs health ≥ 50%) is the emergency exit; take it early. |
 | 1630-1643 | Scrapped the spent lifters before they could shatter; repacked satellite #2 | — | Scrap spent lifters on arrival (they yield parts, and can't become debris). |
 | ~1730 | All four LEO orbits at 100% collision risk (cascade from every team's wrecks) | — | LEO is closed. Clean: `meo_ring` 1.4%, `geo_ring` 5.8%, EML-2/EML-4/SEL-1 < 1%. Starter lifter cannot reach them. |
+| 5191 | `build_assembly` for the two-transmitter beam kit (bp-39495) refused: "requires Vacuum Orbital Shipyard assembly ... off-Earth BOM 0.80 t refined_rare, 0.90 t zero_g_semiconductors" | $0 (refused before any charge), plus $6,000 of stands on a kit we cannot build | A registered blueprint and passing stands do not prove a kit can be built. `vacuum_only` is forced by solar area > 300 m² (two transmitters) or any electric/nuclear module (actions.md 120). Send the real `build_assembly` alone, before stands and before anything is bundled with it. One transmitter per satellite builds on Earth (7.8 t). |
 
 ## Rules (enforced by `scripts/preflight.py`)
 
