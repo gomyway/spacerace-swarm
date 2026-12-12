@@ -106,8 +106,10 @@ BEAM_KIT_NAMES = ('beam1', 'bp-44947')
 
 
 def beam_kit(grant):
-    """'beam1' when the approval names the one-transmitter kit ("kit": "beam1" or "bp-44947"), else None."""
-    return BEAM_KIT if isinstance(grant, dict) and str(grant.get('kit', '')) in BEAM_KIT_NAMES else None
+    """The approval's "kit", else main's 'beam' (fly.py points it at the built one-transmitter kit via
+    SPACERACE_BEAM_BP), as on main: Leo's approvals.json carries no kit field."""
+    k = str(grant.get('kit') or 'beam') if isinstance(grant, dict) else 'beam'
+    return BEAM_KIT if k in BEAM_KIT_NAMES else k
 
 
 def mission_cmds(step, node='leo_return', site_id='', kit=BEAM_KIT):
@@ -152,17 +154,15 @@ LEO_SPEND = {'beamed_energy': 0, 'tender': TENDER_LAUNCH}   # the beam kit, lift
 
 
 def mission_for(step, grant=None):
-    """The live commands for a step; the approval may carry "tag" and "no_refuel" for the beam launch, and must name
-    the one-transmitter kit ("kit": "beam1" / "bp-44947"), else the beam has no mission (None)."""
+    """The live commands for a step (main's behaviour): the approval may carry "kit", "tag", "no_refuel", "build"."""
     m = MISSIONS.get(step)
     if not m or step != 'beamed_energy':
         return m
     g = grant if isinstance(grant, dict) else {}
-    if not beam_kit(g):
-        return None
-    cmd = ['python3', 'scripts/fly.py', 'launch', '--kit', BEAM_KIT, '--lifter', 'zerog-lifter-1',
-           '--tag', str(g.get('tag') or 'lb1'), '--dest', LEO_NODE]
-    return [cmd + (['--no-refuel'] if g.get('no_refuel', True) else [])]
+    base = ['--kit', beam_kit(g), '--lifter', 'zerog-lifter-1', '--tag', str(g.get('tag') or 'lb1')]
+    launch = ['python3', 'scripts/fly.py', 'launch'] + base + ['--dest', LEO_NODE]
+    build = [['python3', 'scripts/fly.py', 'build'] + base] if g.get('build') is True else []
+    return build + [launch + (['--no-refuel'] if g.get('no_refuel', True) else [])]
 
 
 def granted(g, step, cost, tick=None):

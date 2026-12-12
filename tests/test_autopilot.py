@@ -234,7 +234,7 @@ class AutopilotTest(unittest.TestCase):
             d = leo(snap(), state)
             self.assertEqual(d['choice']['step'], 'beamed_energy')
             no_kit = dict(G, beamed_energy={k: v for k, v in G['beamed_energy'].items() if k != 'kit'})
-            self.assertIsNone(leo(snap(), state, g=no_kit)['choice'])          # never the two-transmitter 'beam'
+            self.assertIn('beam', leo(snap(), state, g=no_kit)['choice']['mission'][0])  # main's default kit (SPACERACE_BEAM_BP)
             with mock.patch.object(ap, 'STOP', __file__):                       # data/STOP blocks the paid step
                 self.assertIn('proposal', ap.act(d, state, auto_paid=True))
             with mock.patch.object(spacerace, 'HOLD', True):
@@ -455,19 +455,6 @@ class AutopilotTest(unittest.TestCase):
         ours = [{'label': l, 'node_id': 'earth_woomera'} for l in ('beam-kit-ap2', 'lifter-ap12', 'kit-ap3-x')]
         self.assertEqual(ap.pad_foreign([LIFTER] + ours), [])
         self.assertEqual(ap.pad_foreign([{'label': 'beam-kit-lap1', 'node_id': 'earth_woomera'}]), ['beam-kit-lap1'])
-
-    def test_beam_pair_without_beam1_kit_never_runs(self):
-        g = {'beam_pair': dict(PAIR['beam_pair'], kit='beam')}
-        _, d = run(snap(beam_supply=400.0), [LIFTER], grants=g)
-        import spacerace
-        old = (spacerace.HOLD, ap.subprocess.run, ap.STOP)
-        calls = []
-        spacerace.HOLD, ap.subprocess.run, ap.STOP = False, lambda *a, **k: calls.append(a), '/nonexistent/STOP'
-        try:
-            self.assertIn('beam1', ap.act(copy.deepcopy(d), {}, True, g))
-        finally:
-            spacerace.HOLD, ap.subprocess.run, ap.STOP = old
-        self.assertEqual(calls, [])
 
     def test_opportunities_go_to_executor_with_gated_ctx(self):
         import types
