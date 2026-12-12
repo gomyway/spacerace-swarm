@@ -37,7 +37,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spacerace.control import idempotency_key  # noqa: E402
 
 HOME_PAD, LIFTER_BP = 'earth_woomera', 'bp_starter_lifter_mk1'
-AZIMUTH, ASCENT = 46.36, 'gnc-37243'
+ASCENT = 'gnc-37243'
+from fly import AZIMUTH_BY_DEST  # noqa: E402  one table for every mission (leo_return 46.36, leo_freeflyer 90.0)
 FUEL = {'lox': 414.0, 'lch4': 90.2, 'lh2': 15.7}          # tank cap 520 t; 522 t is refused
 CARGO = {'structural_parts': 1.6, 'avionics': 0.6}         # already bought, at Woomera
 STATE = os.path.join(ROOT, 'data', 'tender_mission.json')
@@ -46,6 +47,12 @@ SCRUB_TRIES, SCRUB_WAIT_S = 8, 12.0
 
 class Stop(Exception):
     """The mission stops here; the message names the step and the reason."""
+
+
+def azimuth_for(dest):
+    if dest not in AZIMUTH_BY_DEST:
+        raise Stop(f'no launch azimuth for {dest!r} (fly.AZIMUTH_BY_DEST); nothing sent')
+    return AZIMUTH_BY_DEST[dest]
 
 
 def plan(a):
@@ -62,7 +69,7 @@ def plan(a):
         {'kind': 'bind_flight_software', 'assembly_id': a.lifter, 'phase': 'ascent', 'program_id': ASCENT},
         {'kind': 'bind_site_autonomy', 'assembly_id': a.lifter, 'program_id': getattr(a, 'site_id', None) or a.site}]))
     steps.append(('launch', [
-        {'kind': 'launch_transit', 'assembly_id': a.lifter, 'destination_node': a.dest, 'launch_azimuth_deg': AZIMUTH,
+        {'kind': 'launch_transit', 'assembly_id': a.lifter, 'destination_node': a.dest, 'launch_azimuth_deg': azimuth_for(a.dest),
          'kits': [a.kit], 'cargo': dict(CARGO), 'weather_override': False}]))
     steps.append(('stow', [{'kind': 'repack_assembly', 'assembly_id': a.lifter}]))
     return steps
