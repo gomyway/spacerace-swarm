@@ -18,3 +18,11 @@ the pending tender launch) and `/logs` is JSON lines, also appended to `logs/ops
 It reads only the free endpoints (stream, whoami, leaderboard, market, catalog). Decisions of the repack guard
 (`scripts/guard_v2.py`, `data/guard/log.jsonl`) appear on the page and in `/logs` as they are written. Offline replay, no token needed:
 `python3 -m spacerace.status_server --fixture fixtures/stream-sample.jsonl`
+
+## Guard (free, repack-first)
+
+    python3 scripts/guard_v2.py --dry                 # decisions only; run one window before going live
+    python3 scripts/guard_v2.py --operator <name>     # live: repack / repair / scrap own wrecks / cancel queued deploys
+
+Alan's conservative guard (issue #5): stows on R1-R10, redeploys only with `--allow-deploy` and never under HOLD. It reads
+the free stream and catalog only and refuses every other endpoint and action kind. Decisions: `data/guard/log.jsonl`.
