@@ -14,7 +14,8 @@ company stream, each with a deterministic idempotency key (a rerun never double-
   fuelbind  refuel the lifter, bind the ascent program and the site program
   launch    launch_transit with the kit and the cargo; a WEATHER scrub waits and retries, never weather_override
   arrive    wait until the lifter shows at the destination in the telemetry pulse (free stream)
-  scrap     scrap the spent lifter (a lifter left in orbit becomes a wreck, then debris)
+  stow      repack the spent lifter into a stowed kit (NEV keeps its ~$220k, a kit cannot shatter into debris);
+            only if the repack is refused, scrap it (a lifter left in orbit can wreck, then shatter into debris)
   handoff   print the guard_v2 command. The tender STAYS STOWED: deploying it, and redeploying satellite #2 from
             kit-38028, is guard_v2's job behind --allow-deploy and Leo's OK (Alan's condition 2). This script never
             sends deploy_kit.
@@ -63,7 +64,7 @@ def plan(a):
     steps.append(('launch', [
         {'kind': 'launch_transit', 'assembly_id': a.lifter, 'destination_node': a.dest, 'launch_azimuth_deg': AZIMUTH,
          'kits': [a.kit], 'cargo': dict(CARGO), 'weather_override': False}]))
-    steps.append(('scrap', [{'kind': 'scrap_assembly', 'assembly_id': a.lifter}]))
+    steps.append(('stow', [{'kind': 'repack_assembly', 'assembly_id': a.lifter}]))
     return steps
 
 
@@ -135,7 +136,7 @@ def fly(a, link, gate, state=None, save=lambda s: None, sleep=time.sleep, say=pr
         if step in state['done']:
             say(f'== {step}: already confirmed, skipping')
             continue
-        if step == 'scrap':
+        if step == 'stow':
             wait_arrival(link, a.lifter, a.dest, sleep=sleep, say=say)
         for _ in range(SCRUB_TRIES):
             attempt = state['tries'].get(step, 0)
@@ -149,6 +150,12 @@ def fly(a, link, gate, state=None, save=lambda s: None, sleep=time.sleep, say=pr
                 say(f'   weather scrub: holding {SCRUB_WAIT_S:.0f} s (never weather_override)')
                 sleep(SCRUB_WAIT_S)
                 continue
+            if step == 'stow':                              # repack refused: scrap, so it can never become debris
+                say(f"   repack refused ({bad[0].get('summary')}); scrapping {a.lifter} instead")
+                scrap = [{'kind': 'scrap_assembly', 'assembly_id': a.lifter}]
+                if [r for r in act(link, 'scrap', idempotency_key(a.mission, 'scrap', 0), scrap, sleep=sleep, say=say) if not r.get('ok')]:
+                    raise Stop(f'stow: repack and scrap both refused; {a.lifter} is idle in orbit: stow or scrap it by hand')
+                break
             raise Stop(f"{step}: failed receipt: {bad[0].get('summary')}")
         else:
             raise Stop(f'launch: still scrubbed after {SCRUB_TRIES} tries; rerun later')
@@ -183,7 +190,7 @@ def main(argv=None, link=None):
         print(f'DRY RUN (nothing is sent). HOLD is {"ON" if spacerace.HOLD else "off"}.')
         print('gate      preflight --kit tender --dest', a.dest, '--site', a.site)
         for step, actions in plan(a):
-            if step == 'scrap':
+            if step == 'stow':
                 print(f'arrive    wait for {a.lifter} at {a.dest} in the telemetry pulse')
             print(f'{step:9s} key {idempotency_key(a.mission, step, 0)}')
             for x in actions:

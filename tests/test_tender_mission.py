@@ -51,12 +51,12 @@ class TenderMissionTest(unittest.TestCase):
         state = run(link)
         kinds = [[x['kind'] for x in b['actions']] for b in link.posts]
         self.assertEqual(kinds, [['refuel_assembly', 'bind_flight_software', 'bind_site_autonomy'],
-                                 ['launch_transit'], ['scrap_assembly']])
+                                 ['launch_transit'], ['repack_assembly']])
         launch = link.posts[1]['actions'][0]
         self.assertEqual((launch['assembly_id'], launch['kits'], launch['cargo'], launch['weather_override'],
                           launch['launch_azimuth_deg'], launch['destination_node']),
                          ('lifter-2', ['kit-38659'], {'structural_parts': 1.6, 'avionics': 0.6}, False, 46.36, 'leo_return'))
-        self.assertEqual(state['done'], ['fuelbind', 'launch', 'scrap'])
+        self.assertEqual(state['done'], ['fuelbind', 'launch', 'stow'])
         keys = [b['idempotency_key'] for b in link.posts]
         self.assertEqual(len(set(keys)), 3)
         again = FakeLink()
@@ -76,7 +76,7 @@ class TenderMissionTest(unittest.TestCase):
         with self.assertRaises(tm.Stop) as e:
             run(link)
         self.assertIn('launch: failed receipt', str(e.exception))
-        self.assertEqual(len(link.posts), 2)                                       # fuelbind, launch; never scrap
+        self.assertEqual(len(link.posts), 2)                                       # fuelbind, launch; never stow
         gated = FakeLink()
         with self.assertRaises(tm.Stop):
             run(gated, gate=lambda: False)
