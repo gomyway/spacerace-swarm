@@ -71,7 +71,8 @@ def plan(a):
     steps.append(('launch', [
         {'kind': 'launch_transit', 'assembly_id': a.lifter, 'destination_node': a.dest, 'launch_azimuth_deg': azimuth_for(a.dest),
          'kits': [a.kit], 'cargo': dict(CARGO), 'weather_override': False}]))
-    steps.append(('stow', [{'kind': 'repack_assembly', 'assembly_id': a.lifter}]))
+    if getattr(a, 'stow', False):   # only once its kit is off it: what a repack or scrap does to kits aboard is unverified
+        steps.append(('stow', [{'kind': 'repack_assembly', 'assembly_id': a.lifter}]))
     return steps
 
 
@@ -170,7 +171,10 @@ def fly(a, link, gate, state=None, save=lambda s: None, sleep=time.sleep, say=pr
         save(state)
     say('== handoff: the tender is a stowed kit at ' + a.dest + '. Deploys go through the guard, with Leo\'s OK:')
     say(f'   python3 scripts/guard_v2.py --operator <name> --allow-deploy --tender-parts-t {CARGO["structural_parts"]} '
-        f'--kit {a.kit}:{a.dest}:{a.site}:1.0:tender-kit-2 --kit kit-38028:{a.dest}:{a.site}:0.87:compute-lt2')
+        f'--kit {a.kit}:{a.dest}:{getattr(a, "site_id", None) or a.site}:1.0:tender-kit-2 '
+        f'--kit kit-38028:leo_return:{getattr(a, "site_id", None) or a.site}:0.87:compute-lt2')
+    if not getattr(a, 'stow', False):
+        say(f'   {a.lifter} is NOT stowed: once the tender kit is deployed off it, rerun with --stow (repack, scrap if refused)')
     return state
 
 
@@ -185,6 +189,7 @@ def main(argv=None, link=None):
     p.add_argument('--dest', default='leo_return')
     p.add_argument('--site', default='compute_site_v2')
     p.add_argument('--site-id', default='edge-41631', help='the edge-* id upload_site_autonomy returned for --site (edge-41631 = compute_site_v2 at c9b9953, uploaded tick 4120): the server binds by id, not by name')
+    p.add_argument('--stow', action='store_true', help='also repack the spent lifter (scrap if refused); only after its kit is deployed off it')
     p.add_argument('--mission', default='tender-2', help='names the idempotency keys and the resume record')
     a = p.parse_args(argv)
     import spacerace
