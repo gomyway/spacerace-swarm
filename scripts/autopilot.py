@@ -558,6 +558,7 @@ def _act_leo(c, decision, state, g):
     state['last_paid'] = decision['tick']  # set before running: a crash mid-mission must not retry it next poll
     state['fired'][c['step']] = {'tick': decision['tick'], 'result': 'running'}
     save_state(state)
+    paid = False  # has a paid command run? Before that, a stop costs nothing and the step may run again later
     for cmd in mission:
         if os.path.exists(STOP):
             state['fired'][c['step']]['result'] = 'retry'
