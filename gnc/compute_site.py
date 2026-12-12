@@ -5,6 +5,9 @@
 T_SET = 322.0      # bus setpoint (junction factor is 1.0 up to 335 K; ~7 K overshoot margin)
 T_COLD = 255.0     # below this, generate heat (compute first, heater if compute is not allowed)
 RESERVE = 0.30     # battery fraction kept for survival heating
+LOOP_NOM_KPA = 250.0  # coolant loop header pressure when healthy
+LOOP_MIN_KPA = 180.0
+LEAK_KPA = 5.0     # kPa/tick pressure decay treated as a leak
 EVADE_PCT = 0.0    # dodge every flagged conjunction: ~40 kWh vs a -70% health collision
 
 
@@ -22,9 +25,34 @@ def flag(telem, k):
     return bool(v)
 
 
+def leaking(telem, mem, k):
+    # A loop is leaking if its pressure is low or falling > LEAK_KPA/tick; latched until it is back to nominal.
+    p = num(telem, k, LOOP_NOM_KPA)
+    last = mem.get(k, p)
+    mem[k] = p
+    bad = mem.get(k + "_bad", False)
+    if p < LOOP_MIN_KPA or last - p > LEAK_KPA:
+        bad = True
+    elif p >= LOOP_NOM_KPA - 10.0:
+        bad = False
+    mem[k + "_bad"] = bad
+    return bad
+
+
+def coolant(telem, mem):
+    # Isolate a leaking loop onto the healthy one; if both leak, keep both for cooling capacity.
+    a = leaking(telem, mem, "loop_a_kpa")
+    b = leaking(telem, mem, "loop_b_kpa")
+    if a and not b:
+        return "loop_b"
+    if b and not a:
+        return "loop_a"
+    return "dual"
+
+
 def step_site(telem, mem):
     T = num(telem, "bus_temp_k", T_SET)
-    out = {"coolant_loop": "dual", "enabled": True}
+    out = {"coolant_loop": coolant(telem, mem), "enabled": True}
 
     # Single-event latch-up: only a power cycle gets through, do nothing else this tick.
     if flag(telem, "sel_latched"):
