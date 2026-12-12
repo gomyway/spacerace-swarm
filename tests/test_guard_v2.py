@@ -126,7 +126,7 @@ class Execution(unittest.TestCase):
         self.assertEqual(len(keys), 3)                         # ticks 100, 102 (no receipt), 104 (refused); OK at 106
         self.assertEqual(len(set(keys)), 3)
         self.assertEqual(guard.kits['kit-777']['health'], 0.70)
-        self.assertEqual(guard.kits['kit-777']['site'], 'beam_site_v1')
+        self.assertIsNone(guard.kits['kit-777']['site'])       # no --kit record for beam-1: no program name is guessed
 
     def test_rollback_sends_the_stow_again(self):
         for rolled in (obs(95, [asm(health=0.70)]), obs(103, [asm(health=0.70)], epoch=8)):
@@ -175,7 +175,7 @@ class Execution(unittest.TestCase):
         self.assertIn('rollback', [d['action'] for d in decisions])
 
 
-KIT = {'kit_id': 'kit-38028', 'node': NODE, 'site': 'compute_site_v2', 'health': 0.85, 'label': 'compute-lt2'}
+KIT = {'kit_id': 'kit-38028', 'node': NODE, 'site': 'edge-123', 'health': 0.85, 'label': 'compute-lt2'}
 CALM = dict(risk=30.0, debris=1.0)
 
 
@@ -208,14 +208,25 @@ class Deploy(unittest.TestCase):
                         [obs(100 + k, risk=42.0, debris=1.0) for k in range(40)])   # median 42 > 40 (D2), under R4
         self.assertEqual(noisy, [])
 
-    def test_deploy_bind_repair_go_out_as_one_batch(self):
+    def test_deploy_goes_alone_then_the_bind_follows_by_asm_id_and_edge_id(self):
         guard = g.Guard(kits=[KIT], allow_deploy=True, hold=False)
         batches, _ = self.run_quiet(guard)
-        self.assertEqual(kinds(batches), [['deploy_kit', 'bind_site_autonomy', 'repair_assembly']])
-        self.assertEqual(batches[0][1][1], {'kind': 'bind_site_autonomy', 'assembly_id': 'compute-lt2',
-                                            'program_id': 'compute_site_v2'})
+        self.assertEqual(batches[0][1], [{'kind': 'deploy_kit', 'kit_id': 'kit-38028', 'label': 'compute-lt2'}])
         more, _ = play(guard, [obs(131), obs(132)])
-        self.assertEqual(more, [])                             # not sent twice while the first is pending
+        self.assertEqual(more, [])                             # no asm-* id yet: nothing by label, no second deploy
+        landed = {'tick': 133, 'ok': True, 'created_id': 'asm-9',
+                  'summary': "deployed kit kit-38028 as 'compute-lt2' (asm-9) at leo_return"}
+        bind, _ = play(guard, [obs(133, receipts=[landed])])
+        self.assertEqual(bind[0][1], [{'kind': 'bind_site_autonomy', 'assembly_id': 'asm-9', 'program_id': 'edge-123'}])
+        # the server binds by edge-* id, never by name: a name is refused live, and in a dry run nothing is bound
+        with self.assertRaises(SystemExit):
+            g.main(['--operator', 'x', '--allow-deploy', '--kit', 'kit-1:leo_return:compute_site_v2:0.9'])
+        named = g.Guard(kits=[dict(KIT, site='compute_site_v2')], allow_deploy=True, hold=False)
+        batches, decisions = self.run_quiet(named)
+        new = asm('asm-9', 'compute-lt2', 0.9)
+        batches += play(named, [obs(131, [asm(), new]), obs(132, [asm(), new])])[0]
+        self.assertEqual(kinds(batches), [['deploy_kit']])
+        self.assertIn('bind_skipped', [d['action'] for d in decisions])
 
     def test_deploy_receipt_and_an_impact_in_the_same_tick_still_stow(self):
         guard = g.Guard(kits=[KIT], allow_deploy=True, hold=False)
@@ -241,13 +252,15 @@ class Deploy(unittest.TestCase):
         self.assertNotIn('deploy_kit', later)                                   # the kit stays stowed (dwell restarts)
 
     def test_tender_cycle_deploy_repair_repack(self):
-        tender_kit = {'kit_id': 'kit-38659', 'node': NODE, 'site': 'compute_site_v2', 'health': 1.0, 'label': 'tender-kit-2'}
+        tender_kit = {'kit_id': 'kit-38659', 'node': NODE, 'site': 'edge-41631', 'health': 1.0, 'label': 'tender-kit-2'}
         guard = g.Guard(kits=[tender_kit], allow_deploy=True, hold=False, tender_parts_t=1.6)
         batches, _ = play(guard, [obs(100), obs(101, [asm(health=0.85)])])
-        self.assertEqual(kinds(batches), [['deploy_kit', 'bind_site_autonomy', 'repair_assembly']])
-        self.assertEqual(batches[0][1][2], {'kind': 'repair_assembly', 'assembly_id': 'asm-1'})
+        self.assertEqual(kinds(batches), [['deploy_kit']])     # the tender goes up alone
         up = asm('asm-t', 'tender-kit-2', 1.0)
         batches, decisions = play(guard, [obs(102, [asm(health=0.85), up]), obs(103, [asm(health=0.95), up])])
+        sent = [a for _, acts in batches for a in acts]
+        self.assertIn({'kind': 'repair_assembly', 'assembly_id': 'asm-1'}, sent)          # once it is in the pulse
+        self.assertIn({'kind': 'bind_site_autonomy', 'assembly_id': 'asm-t', 'program_id': 'edge-41631'}, sent)
         self.assertEqual([(d['tick'], d['rule'], d['asset']) for d in decisions if d['action'] == 'stow'],
                          [(103, 'E4', 'asm-t')])
         self.assertEqual(kinds(batches)[-1], ['repack_assembly'])
@@ -277,6 +290,37 @@ class Allowlists(unittest.TestCase):
         g.Io(self.request, allow_deploy=True).send('k', [{'kind': 'deploy_kit', 'kit_id': 'kit-1'}])
         g.Io(self.request, dry=True).send('k', [{'kind': 'repack_assembly', 'assembly_id': 'asm-1'}])
         self.assertEqual([(m, p) for m, p, _ in self.calls], [('POST', '/v1/company/actions')])
+
+    def test_lost_stream_packets_send_the_recent_stows_again(self):
+        pulse = lambda seq, tick, rows: {'seq': seq, 'tick': tick, 'kind': 'telemetry_pulse', 'data': {'assemblies': rows}}
+        ok = {'seq': 11, 'tick': 201, 'kind': 'action_receipt',
+              'data': {'ok': True, 'summary': 'Repacked beam-1 (asm-1) into kit', 'created_id': 'kit-5'}}
+        cat = {'tick': 200, 'recent_impacts': [], 'nodes': [{'id': NODE, 'collision_risk_pct': 30.0, 'orbital_debris_t': 1.0}]}
+        polls = [[{'current_tick': 200, 'latest_seq': 9, 'packets': [pulse(9, 200, [asm(health=0.6)])]}],
+                 # two pages in one poll: the second is read because has_more is set
+                 [{'current_tick': 201, 'latest_seq': 12, 'has_more': True, 'packets': [ok]},
+                  {'current_tick': 201, 'latest_seq': 12, 'packets': [pulse(12, 201, [])]}],
+                 # the cursor (12) is behind the buffer (from 40): packets were lost; no pulse says where asm-1 is
+                 [{'current_tick': 230, 'latest_seq': 41, 'min_available_seq': 40,
+                   'packets': [{'seq': 41, 'tick': 230, 'kind': 'event', 'data': {}}]}]]
+        asked = []
+
+        def request(method, path, params=None, json=None):
+            self.calls.append((method, path, json))
+            if path == '/v1/company/stream':
+                asked.append(params['after_seq'])
+                return 200, polls[0].pop(0)
+            return 200, cat if method == 'GET' else {'ok': True}
+
+        io, guard, lines = g.Io(request), g.Guard(), []
+        feed = g.Feed(io)
+        for _ in range(3):
+            g.run_once(guard, feed, io, lines.append)
+            polls.pop(0)
+        self.assertEqual(asked, [0, 9, 11, 12])
+        self.assertEqual([d['action'] for d in lines if d['rule'] == 'R10'], ['lost_packets'])
+        posts = [j['actions'] for m, p, j in self.calls if m == 'POST']
+        self.assertEqual(posts, [[{'kind': 'repack_assembly', 'assembly_id': 'asm-1'}]] * 2)
 
     def test_one_loop_reads_free_paths_and_posts_only_the_stow(self):
         bodies = {'/v1/company/stream': {'current_tick': 200, 'latest_seq': 9, 'packets': [
