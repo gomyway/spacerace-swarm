@@ -15,7 +15,7 @@ GUESSES (not in the spec, documented here, tune once HITL data exists):
     on A_s = pi*(D/2)^2. The sin(bank) (cross-range) lift component is discarded.
   * Retro thrust (when throttle > 0) points opposite the air-relative velocity; nozzle
     backpressure & 0.32 throttle floor per §4.2.
-  * Parachutes: auto-deploy (no command key exists) when has_chutes, alt_m < 10 km and
+  * ponytail: GUESS, unvalidated. Parachutes: auto-deploy (no command key exists) when has_chutes, alt_m < 10 km and
     v_air < 250 m/s. Canopy CdA sized so a 14.0 t capsule descends at 7.5 m/s at sea level
     (=> "parachutes alone land <= 14 t"); heavier masses descend faster and need retro.
     Inflation is load-limited to 4 g (idealised reefing) and full after 6 s.
@@ -39,6 +39,7 @@ G_LIMIT, TD_LIMIT, CHUTE_MAX_T = 14.5, 8.0, 14.0
 CHUTE_CDA = 2.0 * CHUTE_MAX_T * 1000.0 * G0 / (RHO0 * 7.5 ** 2)  # ~3985 m^2
 CHUTE_ALT, CHUTE_VAIR, CHUTE_G, CHUTE_FILL_S = 10000.0, 250.0, 4.0, 6.0
 WOOMERA_LAT, WOOMERA_ELEV = -30.955, 167.0
+ENTRY_FPA_DEG = -4.0  # recommended launch_transit entry_fpa_deg: mid-corridor in sim and sim_ref (docs/return.md)
 
 DEFAULT_CAPSULE = {"mass_t": 8.0, "diameter_m": 4.0, "ablator_mass_t": 0.6, "lift_to_drag": 0.3,
                    "has_chutes": True, "max_thrust_kn": 0.0, "engine_count": 1, "isp_s": 300.0,

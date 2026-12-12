@@ -26,7 +26,8 @@ def run_ascent(step, vehicle=None, pad=None, azimuth_deg=90.0, payload_t=0.0, se
     max_q_lim = fairing.get("max_q_pa", 52000.0) if fairing else 52000.0
     tgt = max(target_alt_m, ATM_TOP + 35000.0)
     min_peri = ATM_TOP + 35000.0
-    cmd = {"throttle": 0.0, "pitch_deg": 90.0, "active_engines": stages[0]["engine_count"]}
+    # frac: share of the step's full burn that the tank can still feed (1.0 unless it runs dry mid-step)
+    cmd = {"throttle": 0.0, "pitch_deg": 90.0, "active_engines": stages[0]["engine_count"], "frac": 1.0}
 
     def struct_t():  # everything except current stage propellant
         return (sum(dry[k:]) + sum(fuel[k + 1:]) + payload_t + m_frame + (fair_mass if fair_attached else 0.0))
@@ -41,8 +42,8 @@ def run_ascent(step, vehicle=None, pad=None, azimuth_deg=90.0, payload_t=0.0, se
         cd, A = ascent_cd(M, fairing, fair_attached)
         q = 0.5 * rho * vair * vair
         D = q * cd * A
-        thr = cmd["throttle"] if mp > 0 else 0.0
-        F, mdot, fmax, isp = engine(stages[k], p, thr, cmd["active_engines"], thrust_disp)
+        F, mdot, fmax, isp = engine(stages[k], p, cmd["throttle"], cmd["active_engines"], thrust_disp)
+        F, mdot = F * cmd["frac"], mdot * cmd["frac"]
         pr = math.radians(cmd["pitch_deg"])
         Fr, Ft = F * math.sin(pr), F * math.cos(pr)
         Dr, Dt = (-D * vr / vair, -D * vat / vair) if vair > 0 else (0.0, 0.0)
@@ -115,8 +116,16 @@ def run_ascent(step, vehicle=None, pad=None, azimuth_deg=90.0, payload_t=0.0, se
         if cmd["throttle"] > 0 and y[4] > 0 and stages[k]["propellant"] in VAC_ONLY and aux["p"] > 1000.0:
             return done(False, "rud_engine_atmospheric_block")
 
+        # Depletion inside a step: scale the whole step's thrust so it burns exactly what is left (the real
+        # stand run separated S1 at T+179.0 with 0.0 t). Gating thrust per RK4 substep on mp > 0 instead
+        # left ~0.14 t of dregs and a 0.5 s late separation (docs/calibration.md).
+        cmd["frac"] = 1.0
+        if cmd["throttle"] > 0:
+            mdot0 = engine(stages[k], aux["p"], cmd["throttle"], cmd["active_engines"], thrust_disp)[1]
+            need = mdot0 / 1000.0 * DT
+            cmd["frac"] = 0.0 if y[4] <= 0 else min(1.0, y[4] / need)
         y = rk4(lambda s: forces(s)[0], y)
-        y[4] = max(0.0, y[4])
+        y[4] = 0.0 if y[4] < 1e-6 else y[4]
         t += DT
         if y[0] - R_E > 0.5:
             lifted = True

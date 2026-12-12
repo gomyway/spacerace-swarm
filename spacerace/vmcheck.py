@@ -1,8 +1,12 @@
 """Static checker + local runner for the onboard Python-subset VM (docs/flight-vm.md).
 
-check(source, entry) -> list[str]   grammar/budget errors, empty = OK
+check(source, entry) -> list[str]   grammar/budget errors, empty = OK (superset of vm_lint.lint's checks)
 run(source, entry, telem, mem, budget=None) -> dict   exec one step with VM builtins + op budget
-CLI: python3 -m sr.vmcheck gnc/ascent.py step
+CLI: python3 -m spacerace.vmcheck programs/ascent_v1.py [step|step_site]   (entry defaults by file name)
+
+Deliberately stricter than the doc's NOT-supported list: tuples, slices, comprehensions, f-strings and
+math.<fn> are rejected because they are not in the supported grammar/types (a compile_error costs a launch).
+Op counts are an AST-node-per-line estimate, not calibrated against the real VM.
 """
 import ast
 import math
@@ -95,8 +99,16 @@ def check(source, entry):
             k = len(n.elts if t is ast.List else n.keys)
             if k > MAX_COLLECTION:
                 err(n, f"collection literal has {k} elements > {MAX_COLLECTION}")
-        elif t is ast.FunctionDef and n.decorator_list:
-            err(n, "decorators not supported")
+        elif t is ast.FunctionDef:
+            a = n.args
+            if n.decorator_list or n.returns:
+                err(n, "decorators/annotations not supported")
+            if a.defaults or a.kw_defaults or a.kwonlyargs or getattr(a, "posonlyargs", None) or a.vararg or a.kwarg:
+                err(n, "only plain positional parameters are supported")
+        elif t is ast.AnnAssign:
+            err(n, "annotations not supported")
+        elif t in (ast.For, ast.While) and n.orelse:
+            err(n, f"{t.__name__.lower()}/else not supported")
         elif t is ast.Attribute:
             if isinstance(n.value, ast.Name) and n.value.id == "math":
                 if n.attr not in MATH_ATTRS:
@@ -118,11 +130,17 @@ def check(source, entry):
                 if isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id == f.name:
                     err(c, f"recursive call to {f.name}() (VM depth limit {MAX_DEPTH})")
 
+    for n in tree.body:
+        if not isinstance(n, (ast.FunctionDef, ast.Import, ast.Assign, ast.Expr)):
+            err(n, "top level may hold only def, import math and constants")
+
     ent = [f for f in tree.body if isinstance(f, ast.FunctionDef) and f.name == entry]
     if not ent:
         errs.append(f"missing top-level def {entry}(telem, mem)")
     elif len(ent[0].args.args) != 2 or ent[0].args.vararg or ent[0].args.kwarg:
         err(ent[0], f"{entry} must take exactly (telem, mem)")
+    elif not any(isinstance(r, ast.Return) and r.value is not None for r in ast.walk(ent[0])):
+        err(ent[0], f"{entry}() must return a command dict")
     return errs
 
 
@@ -188,11 +206,16 @@ def run(source, entry, telem, mem, budget=None):
     return out
 
 
+def entry_for(path):
+    """Site autonomy programs (file name contains 'site') use step_site; everything else step."""
+    return "step_site" if "site" in path.rsplit("/", 1)[-1] else "step"
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit("usage: python3 -m sr.vmcheck FILE ENTRY")
+    if len(sys.argv) not in (2, 3):
+        sys.exit("usage: python3 -m spacerace.vmcheck FILE [ENTRY]")
     with open(sys.argv[1]) as fh:
-        problems = check(fh.read(), sys.argv[2])
+        problems = check(fh.read(), sys.argv[2] if len(sys.argv) == 3 else entry_for(sys.argv[1]))
     for p in problems:
         print(f"{sys.argv[1]}: {p}")
     print("OK" if not problems else f"{len(problems)} error(s)")
