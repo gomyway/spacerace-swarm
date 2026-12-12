@@ -43,7 +43,7 @@ KITS = {                            # blueprint already registered on our compan
 SPARE_T = {'compute': 1.5, 'tender': 2.2, 'beam': 0.0}   # lifter carries 13.5 t: fill the rest with structural_parts for tender-1
 
 
-SITE_BY_KIT = {'beam': 'beam_site_v1'}   # Alan: compute_site_v2 would evade forever at leo_return's risk floor
+SITE_BY_KIT = {'beam': 'beam_site_v1b'}  # v1b passed kessler_debris, orbital_conjunction, high_heat on the real stand (691276f)
 
 
 def site_for(kit):
