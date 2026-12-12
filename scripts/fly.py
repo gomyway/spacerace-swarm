@@ -51,11 +51,16 @@ KITS = {                            # blueprint already registered on our compan
     'compute': 'bp-37404',          # frame_orbital, compute_cluster, 3 solar, battery, 2 radiator (11.9 t)
     'tender': 'bp-37900',           # frame_orbital, fabricator, 2 solar, radiator, battery (11.2 t): $0 repairs
     'beam': 'bp-39495',             # frame_orbital, 2 solar_power_transmitter, 2 radiator, 1 solar_array (13.45 t)
+    # bp-39495 was refused (tick 5191: vacuum_only). One transmitter builds on Earth; its id comes from the env once a
+    # human registers it ($0). The 420 kW power_gen of the transmitter is beam output, not bus power: the solar_array
+    # carries the 17.5 kW bus (frame 4 + SPT 12 + radiator 1.5). 8.65 t, $126k import (~$115k at Woomera x0.91).
+    'beam1': os.environ.get('SR_BEAM1_BP', 'UNREGISTERED'),
 }
-SPARE_T = {'compute': 1.5, 'tender': 2.2, 'beam': 0.0}   # lifter carries 13.5 t: fill the rest with structural_parts for tender-1
+BEAM1_MODULES = ['frame_orbital', 'solar_power_transmitter', 'radiator', 'solar_array']  # no electric/nuclear, no solar_area_m2
+SPARE_T = {'compute': 1.5, 'tender': 2.2, 'beam': 0.0, 'beam1': 0.0}   # lifter carries 13.5 t: fill the rest with structural_parts for tender-1
 
 
-SITE_BY_KIT = {'beam': 'beam_site_v1b'}  # v1b passed kessler_debris, orbital_conjunction, high_heat on the real stand (691276f)
+SITE_BY_KIT = {'beam': 'beam_site_v1b', 'beam1': 'beam_site_v1b'}  # v1b passed kessler_debris, orbital_conjunction, high_heat on the real stand (691276f)
 
 
 def site_for(kit):
@@ -153,6 +158,8 @@ def cmd_status(api, a):
 
 
 def cmd_build(api, a):
+    if KITS[a.kit] == 'UNREGISTERED':
+        sys.exit(f'{a.kit}: register the one-transmitter blueprint first ($0, needs a human), then set SR_BEAM1_BP')
     kit = {'kind': 'build_assembly', 'blueprint_id': KITS[a.kit], 'node_id': HOME_PAD, 'packed': True,
            'label': f'{a.kit}-kit-{a.tag}'}
     if a.lifter:   # reuse a lifter already on the pad with its fuel already in stock: build the kit only
