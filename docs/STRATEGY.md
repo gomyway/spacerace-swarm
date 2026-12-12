@@ -13,6 +13,9 @@ Merged from two reviews run today, using free data only:
 
 `scripts/profit_watch.py` keeps the numbers in sections 1–2 current. It writes `data/profit/latest.json` and `log.jsonl` every 30 s from free endpoints, and it never posts. "est." marks an estimate; everything else was measured or is documented.
 
+> **Section 6 (tick ~3460) re-scores every launch in NEV terms, with synergies, from live free data.** Its headline:
+> a launch only pays when a repair tender shares its orbit; the best is a beam satellite on the paid lifter plus a tender.
+
 ## 0. Bottom line
 
 1. **Nothing in orbit is profitable right now, at any cost.**
@@ -104,3 +107,75 @@ Leo's current rule (≤ 25% risk and ≤ 10 t, held 50 ticks) has opened about o
 - **Can a public shipyard at `leo_return` repair our asset?** Two rivals list one. One `repair_assembly` receipt in the next window answers it.
 - **The spike rate λ and background B** drift with other teams' fleets. `profit_watch` logs the inputs to refit them.
 - **When beaming would beat compute:** if compute stays below $200 for 100+ ticks while beaming holds ≥ $400, reconsider the beam satellite (it needs a qualified transmitter site program).
+
+## 6. Launch appraisal: long-term value, synergy, and valuing equipment against cash (tick ~3460)
+
+`scripts/profit_watch.py` now appraises every launch, for all four resources, every 30 s from free reads only:
+- the catalog (node risk, debris, impacts);
+- the macro curves, and their supply trend from rivals;
+- the leaderboard (every operator's NEV and off-Earth assets);
+- `whoami`;
+- our assets, from the newest pulse on the free company stream.
+
+It writes the results to `data/profit/latest.json` under `valuation` and `launch_appraisals`. `--once` prints them.
+`tests/test_resources_e2e.py` runs 10,000 seeded end-to-end cases against it.
+
+### 6.1 Value launches in NEV, not cash
+The score is NEV: cash 1:1, active off-Earth assets at 1.10x appraised value, wrecks at 0.05x, stowed kits included.
+- **A launch turns cash into equipment.** The kit keeps NEV while it is healthy. Only the lifter and fuel (~$284k) are gone on day one.
+- **Wear is depreciation.** NEV lost per active tick ≈ book × wear. At 35–45% risk (wear ~0.0075/tick) a $203k-book beam satellite loses ~$1.5k/tick of value, more than its ~$1,000/tick revenue.
+- **Stowing freezes value.** kit-38028 sat at a flat $121,357 for 150+ ticks.
+- **A loss leaves 5%.**
+- **Deploy rule** (per tick, in the report): deploy only when
+  `units × price − book × (wear + P_kill) > 0`.
+  Without a tender, this is negative at every LEO node today.
+- **The appraisal follows that rule.** When deploying loses NEV, it values the launch as "stays stowed": book minus cash.
+
+**Model** (`appraise()`): expected NEV change at match end = revenue − repair parts + end equipment − cash.
+- Stepped tick by tick in 10-tick chunks: within 0.5% of the per-tick reference in 10,000 cases.
+- Each tick includes:
+  - the active fraction (share of polls inside the guard_v2 window, shrunk to a 0.5 prior);
+  - the kill rate (P_KILL 0.2% prior, updated by impacts seen at the node × an est. 20% share);
+  - the rivals' supply growth on the price curve;
+  - the stow at health 0.80 (0.75 with a tender).
+
+### 6.2 Synergy with what we already have
+| Synergy | Effect in the model | Size today |
+|---|---|---|
+| **Paid lifter** (`zerog-lifter-1` on the pad) | cash = kit + stands only | saves $284k on one launch; it can carry **one** thing (beam satellite *or* zero-g factory) |
+| **Tender at the node** | repair (~10% of restored value in parts) instead of wear, so the satellite can stay up | turns beam from about break-even into **+$100k to +$290k** NEV |
+| **Our own supply in the same sector** | the new unit lowers the price our existing units get (cannibalization) | small now: we sell nothing; it matters for compute + compute |
+| **Same node, correlated loss** | one shatter can take everything at a node | spread beam and tender only if each can be repaired |
+| **Free guard and stow** | caps the loss by stowing | already in the model (stow thresholds) |
+
+### 6.3 Live appraisal (tick ~3460, one poll, so rates are still priors)
+| Launch | Cash | NEV change by match end |
+|---|---|---|
+| Beam satellite → `leo_freeflyer`, paid lifter, **+tender** | $188k (+ the tender's own launch) | **+$289k** |
+| Beam satellite → `leo_return`, paid lifter, +tender | $188k (+ tender) | +$100k |
+| Zero-g factory + capsule → `leo_freeflyer`, paid lifter | $582k | +$99k (P(reentry ok) prior 0.70) |
+| Beam satellite, paid lifter, **no tender** | $188k | about −$14k to +$1k (stays mostly stowed) |
+| Compute satellite, any | $171k–455k | −$15k to −$340k |
+| Any launch on a **new** lifter | +$284k | negative except beam + tender (+$5k) |
+| Rare metals | — | infeasible: needs a lunar landing, mining and a ~11 km/s return |
+
+**Findings:**
+1. **Repair in orbit decides everything.** Without a tender, every flow launch is at best break-even: the guard parks it, or wear eats its book value. With a tender sharing the orbit, a beam satellite on the paid lifter is the best launch we have.
+2. **`leo_freeflyer` beats `leo_return`** at today's risk and debris. The climb needs ~0.6 of the ~0.8 km/s spare, and a tender there would have to fly first.
+3. **The paid lifter goes to one job.** Beam + tender (+$100k to +$290k) ranks above zero-g (+$99k, which also rests on an unflown capsule).
+4. **Compute is out:** 3.6x saturated at $184 and still falling.
+5. **Do nothing new on a fresh lifter** unless a tender is already up.
+
+### 6.4 How the solar operators make money (free public data, tick ~3460)
+Rivals' revenue lines are redacted on the leaderboard, so this is inference:
+- **Supply:** `beamed_energy` world supply is **103 MWh/tick**, up from 9.6 at tick 1831 (10x). Price is $318 (from $454) at 0.78 saturation, so operators share **~$33k/tick**.
+- **Fleet size:** 103 MWh is ~36 two-transmitter LEO satellites, or ~14 at GEO coupling.
+- **They repair in orbit:** the asset leaders (New Atlantis $8.2M off-Earth, Orbital Foundry $6.8M, Banjo $5.7M, Ad Astra $3.0M) and several mid-table teams run **vacuum shipyards**. SpaceY (rank 43, shipyard) lists `sunsat-fdir-v1` ($6k license): "running on our G1 at **leo_return with 0 wear**". That is the tender synergy of 6.2, done with a shipyard.
+- **NEV credits equipment:** a team that builds and keeps assets healthy books them at 1.10x. Building plus repair grows NEV even before revenue.
+- **Banjo (rank 1, NEV $45.4M, 3 contracts, shipyard):** the only public offers are services, a SQL history of every company ($40/query) and a messenger ($5k). Their vehicle blueprints are private. Their NEV is far above their $5.7M of assets, so most of it is cash from contracts and services, not beaming. Their `leaderboard` table stores each company's score JSON per tick. If it holds unredacted revenue lines, one $40 query would show exactly who earns from beaming (Leo's OK; send no plans).
+
+### 6.5 Inputs still to calibrate (all free)
+- **Appraisal vs health:** log `physical_off_earth_assets_value` with health during the first active tick-run. The model assumes value ∝ health × 1.10.
+- **P_KILL and HIT_SHARE:** refit from our own losses and `recent_impacts`, once history has more than one poll.
+- **REPAIR_PARTS_FRAC (0.10):** read it off the first tender repair receipt.
+- **Zero-g:** P(reentry ok) 0.70 is a prior until two reentry stands pass. The production rate and settlement path are docs/ZEROG.md U1–U3.
