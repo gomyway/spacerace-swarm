@@ -15,7 +15,9 @@ from spacerace.economy import HOME_SPACEPORT_ID, MAX_ORDERS, SPOT_TRADE_MAX_T
 
 BLUEPRINT_NAME = 'ancientscience-zerog-1'
 FRAME = 'frame_orbital'
-FACTORY_NODE = 'leo_return'             # 400 km, 51.64 deg: the shell /sim lists for "zero-g foundries, and Earth return"; flown twice with ascent_v1 (az 46.36). leo_freeflyer (28.5 deg) needs a ~325 m/s plane change from Woomera.
+FACTORY_NODE = 'leo_freeflyer'          # 28.5 deg: median risk 34.5%, debris ~0 t (tick ~4100). From Woomera (-30.955) the best ascent is due east (az 90, inc 30.955) plus a 2.46 deg plane change (~325 m/s, passes preflight). leo_return is out (median risk 71%).
+DEFAULT_RECIPE = 'zero_g_biopharma'
+L1_BATCHES = 3                          # recipe runs of inputs that ride with the kit on L1
 REQUIRED_MODULE = 'shipyard_core'
 SECTOR = 'zero_g_manufacturing'
 ZERO_G_EXPORTS = ('zero_g_semiconductors', 'zblan_fiber', 'zero_g_biopharma')
@@ -117,16 +119,18 @@ def power_heat_budget(catalog, blueprint, recipe_id=None, duty_cycle=1.0, solar_
     }
 
 
-def factory_blueprint(catalog, max_mass_t=MAX_KIT_MASS_T, power_margin=POWER_MARGIN) -> dict:
+def factory_blueprint(catalog, max_mass_t=MAX_KIT_MASS_T, power_margin=POWER_MARGIN, battery=False) -> dict:
     """register_blueprint action for the factory: frame_orbital + shipyard_core + power + cooling.
 
-    Starts from one shipyard_core, one battery_bank and one radiator, then adds solar arrays until
+    Agreed plan: no battery_bank (frame_orbital + shipyard_core + solar_array + radiator, 9.05 t,
+    ~$100.1k at Woomera); a battery costs about one batch of inputs. battery=True adds one.
+    Starts from one shipyard_core, one solar_array and one radiator, then adds solar arrays until
     average LEO solar covers `power_margin` x the full-duty draw, and radiators until rejection
     covers the heat. A cargo_bay is added only when the frame and core hold less than one payload
     (on the v1 catalog they hold 18 + 32 = 50 t, so none is needed). Raises ValueError when the
     result breaks the mass cap or the frame slot_capacity.
     """
-    modules = [REQUIRED_MODULE, 'solar_array', 'battery_bank', 'radiator']
+    modules = [REQUIRED_MODULE, 'solar_array', 'radiator'] + (['battery_bank'] if battery else [])
 
     def bp():
         return {'kind': 'register_blueprint', 'name': BLUEPRINT_NAME, 'frame': FRAME, 'modules': list(modules)}
@@ -138,7 +142,7 @@ def factory_blueprint(catalog, max_mass_t=MAX_KIT_MASS_T, power_margin=POWER_MAR
     while len(modules) < slots:
         b = power_heat_budget(catalog, bp())
         if b['power_margin'] < power_margin:
-            modules.insert(modules.index('battery_bank'), 'solar_array')
+            modules.insert(1, 'solar_array')
         elif not b['heat_ok']:
             modules.append('radiator')
         else:

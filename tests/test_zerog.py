@@ -60,15 +60,16 @@ class Blueprint(unittest.TestCase):
         self.assertEqual(self.bp['name'], 'ancientscience-zerog-1')
         self.assertEqual(self.bp['frame'], 'frame_orbital')
         self.assertEqual(self.bp['modules'].count('shipyard_core'), 1)
-        for kind in ('solar_array', 'battery_bank', 'radiator'):
-            self.assertIn(kind, self.bp['modules'])
+        self.assertEqual(self.bp['modules'], ['shipyard_core', 'solar_array', 'radiator'])  # agreed plan: no battery
+        self.assertIn('battery_bank', zerog.factory_blueprint(CATALOG, battery=True)['modules'])
         self.assertLessEqual(set(self.bp['modules']), set(SCHEMA['enums']['modules']))
         check_schema(self, [self.bp])
 
     def test_mass_and_slots(self):
         mass = zerog.factory_mass_t(CATALOG, self.bp)
         self.assertAlmostEqual(mass, sum(MODS[k]['mass_t'] for k in [self.bp['frame']] + self.bp['modules']))
-        self.assertLessEqual(mass, 12.0)
+        self.assertAlmostEqual(mass, 9.05)
+        self.assertAlmostEqual(zerog.factory_build_cost(CATALOG, self.bp), 100100.0)  # 110k x 0.91
         self.assertLessEqual(len(self.bp['modules']), MODS['frame_orbital']['slot_capacity'])
 
     def test_mass_matches_flown_compute_kit(self):
@@ -86,7 +87,9 @@ class Blueprint(unittest.TestCase):
             self.assertGreaterEqual(b['heat_reject_kw'], b['heat_gen_kw'])
         b = zerog.power_heat_budget(CATALOG, self.bp)
         self.assertGreaterEqual(b['power_margin'], 1.5)
-        self.assertGreaterEqual(b['eclipse_hours'], 8.64)  # batteries alone carry a whole dark tick
+        self.assertLess(b['eclipse_hours'], 8.64)  # no battery: frame + core storage only
+        b = zerog.power_heat_budget(CATALOG, zerog.factory_blueprint(CATALOG, battery=True))
+        self.assertGreaterEqual(b['eclipse_hours'], 8.64)  # battery carries a whole dark tick
         # the draw covers at least frame + core at the worst recipe multiplier
         self.assertGreaterEqual(b['draw_kw'], (4.0 + 24.0) * 1.4)
 
@@ -98,7 +101,7 @@ class Blueprint(unittest.TestCase):
 
     def test_mass_cap_enforced(self):
         with self.assertRaises(ValueError):
-            zerog.factory_blueprint(CATALOG, max_mass_t=8.0)
+            zerog.factory_blueprint(CATALOG, max_mass_t=9.0)
 
     def test_deterministic(self):
         self.assertEqual(self.bp, zerog.factory_blueprint(CATALOG))
@@ -229,6 +232,12 @@ class Geometry(unittest.TestCase):
         self.assertAlmostEqual(g['inc_achieved_deg'], 30.955, places=2)
         self.assertTrue(250.0 < g['dv_plane_ms'] < 400.0, g)
 
+    def test_default_node_is_freeflyer_due_east(self):
+        self.assertEqual(zerog.FACTORY_NODE, 'leo_freeflyer')
+        g = zerog.launch_geometry(CATALOG)
+        self.assertEqual((g['node_id'], g['launch_azimuth_deg']), ('leo_freeflyer', 90.0))
+        self.assertAlmostEqual(g['inc_achieved_deg'] - g['inc_target_deg'], 2.455, places=2)
+
     def test_leo_return_matches_flown_azimuth(self):
         g = zerog.launch_geometry(CATALOG, 'leo_return')
         self.assertAlmostEqual(g['launch_azimuth_deg'], 46.36, places=2)  # docs/qualification.md
@@ -246,6 +255,7 @@ class Script(unittest.TestCase):
         cls.mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.mod)
         cls.mod.site_source = lambda name: 'def step_site(telem, mem):\n    return {}\n'
+        cls.post_actions = staticmethod(cls.mod.post_actions)
         cls.mod.post_actions = _no_network
 
     def run_cli(self, *argv):
@@ -264,12 +274,18 @@ class Script(unittest.TestCase):
         for s in plan['steps']:
             self.assertLessEqual(len(s['actions']), 64)
             check_schema(self, s['actions'])
-        self.assertLessEqual(plan['kit_mass_t'], 12.0)
-        self.assertGreater(plan['cost_estimate_usd']['total_first_flight'], 0)
+        self.assertAlmostEqual(plan['kit_mass_t'], 9.05)
+        self.assertEqual(plan['recipe'], 'zero_g_biopharma')
+        self.assertEqual(plan['feedstock_with_kit']['runs'], 3)
+        self.assertEqual(plan['feedstock_with_kit']['inputs_t'],
+                         {'refined_rare': 0.75, 'silicon': 0.6, 'water_ice': 2.4})
+        cost = plan['cost_estimate_usd']
+        self.assertEqual(cost['lifter_and_fuel'], 0.0)  # L1 flies the existing zerog-lifter-1
+        self.assertTrue(140000 < cost['total_first_flight'] < 160000, cost)  # est. kit 100.1k + inputs ~48k
         launch = plan['steps'][1]['actions'][-1]
         self.assertEqual(launch['kind'], 'launch_transit')
-        self.assertEqual(launch['destination_node'], 'leo_return')
-        self.assertAlmostEqual(launch['launch_azimuth_deg'], 46.36, places=2)
+        self.assertEqual(launch['destination_node'], 'leo_freeflyer')
+        self.assertEqual(launch['launch_azimuth_deg'], 90.0)
         self.assertEqual(launch['kits'], ['zerog-factory-kit-1'])
         self.assertLessEqual(plan['kit_mass_t'] + sum(launch.get('cargo', {}).values()), 13.5 + 1e-9)
         # every tonne of cargo on the launch was bought in the build step
@@ -290,6 +306,48 @@ class Script(unittest.TestCase):
         commission = self.run_cli('deploy', '--factory', 'asm-2')
         self.assertEqual([a['kind'] for a in commission['actions']], ['bind_site_autonomy', 'set_policy'])
         self.assertNotEqual(deploy['idempotency_key'], commission['idempotency_key'])
+
+    def test_build_lifter_only_on_request(self):
+        kinds = lambda b: [(a['kind'], a.get('label', a.get('commodity'))) for a in b['actions']]
+        l1 = kinds(self.run_cli('build'))
+        self.assertNotIn(('build_assembly', 'zerog-lifter-1'), l1)
+        self.assertFalse(any(c in ('lox', 'lch4', 'lh2') for _, c in l1))
+        l2 = kinds(self.run_cli('build', '--new-lifter'))
+        self.assertIn(('build_assembly', 'zerog-lifter-1'), l2)
+        self.assertIn(('spot_trade', 'lox'), l2)
+
+    def test_batches_must_fit_lifter(self):
+        self.assertEqual(self.run_cli('plan', '--batches', '1', '--battery')['feedstock_with_kit']['runs'], 1)
+        for argv in (['--batches', '4'], ['--battery']):  # 9.05 + 5.0 and 11.05 + 3.75 > 13.5 t
+            with self.assertRaises(SystemExit):
+                self.mod.main(['plan'] + argv)
+
+    def test_execute_refused_under_hold(self):
+        import spacerace
+        self.assertTrue(spacerace.HOLD)
+        with self.assertRaises(SystemExit):
+            self.mod.main(['build', '--execute'])
+        with self.assertRaises(SystemExit):
+            self.post_actions('k', [])
+
+    def test_posts_route_through_client(self):
+        import spacerace
+        import spacerace.client
+        sent = []
+
+        class Fake:
+            def request(self, method, path, params=None, json=None):
+                sent.append((method, path, json))
+                return 200, {}
+        orig = spacerace.client.Client
+        spacerace.HOLD, spacerace.client.Client = False, Fake
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.post_actions('ancientscience-zerog-build-v1', [{'kind': 'x'}])
+        finally:
+            spacerace.HOLD, spacerace.client.Client = True, orig
+        self.assertEqual(sent, [('POST', '/v1/company/actions',
+                                 {'idempotency_key': 'ancientscience-zerog-build-v1', 'actions': [{'kind': 'x'}]})])
 
     def test_launch_requires_lifter_id(self):
         with self.assertRaises(SystemExit):

@@ -22,6 +22,9 @@ STOW (repack_assembly, the same tick, all exposed assets in one batch) on any on
   R4 median of the last 10 risk reads > 45 %                         or health_bucket not nominal
   R5 health < 0.80 with no tender at the node                     R9 sector price below break-even for 10 ticks
   R10 the tick went backwards or stream_epoch changed: every stow of the last 40 ticks is sent again
+  Z1 a zero-g factory (label zerog-factory-*) idle 2+ consecutive ticks: pulse duty_cycle == 0, flare_active or
+     in_conjunction, unless the pulse says batch_in_progress is True (unknown = stow). The factory is a lump, not a
+     per-tick price business: R9 never applies to it (sector zero_g_manufacturing has no price floor).
 A missing `health` (beacon ticks) is UNKNOWN, never 0. Each send has a fresh idempotency key; a stow with no OK
 receipt after 2 ticks is sent again until the receipt is OK or the asset is gone from the pulse.
 
@@ -67,11 +70,12 @@ CFG = {
     'health_min': 0.80, 'health_min_tender': 0.75, 'repair_below': 0.90, 'slope_max': -0.006, 'slope_ticks': 5,
     'unknown_ticks': 3, 'stale_ticks': 5, 'price_ticks': 10, 'price_min': {'beam': 250.0, 'compute': 200.0},
     'restow_window': 40, 'receipt_ticks': 2, 'repack_floor': 0.50, 'wreck_health': 0.05, 'tender_cycle_ticks': 6,
-    'wreck_prior_health': 0.30, 'cancel_sends': 5,
+    'wreck_prior_health': 0.30, 'cancel_sends': 5, 'idle_ticks': 2,
     'deploy_quiet_ticks': 30, 'deploy_debris_max_t': 2.0, 'deploy_risk_median_max': 40.0, 'deploy_dwell_ticks': 30,
     'deploy_kit_health': 0.80, 'deploy_health_after_repair': 0.85, 'tender_parts_min_t': 0.5,
 }
-SITE_FOR = {'beam': 'beam_site_v1', 'compute': 'compute_site_v2'}       # D6
+SITE_FOR = {'beam': 'beam_site_v1', 'compute': 'compute_site_v2', 'zero_g_manufacturing': 'zerog_site_v1'}  # D6
+ZEROG = 'zero_g_manufacturing'                                         # no price_min entry: no R9 for the lump
 
 
 _FITS = {'repack_assembly': ('repack', 'stow'), 'repair_assembly': ('repair',), 'scrap_assembly': ('scrap',),
@@ -109,6 +113,8 @@ def _impact_id(entry):
 
 def sector_of(label):
     s = str(label or '').lower()
+    if 'zerog-factory' in s or 'zerog_factory' in s or 'zerog_site' in s:
+        return ZEROG
     return 'beam' if ('beam' in s or 'spt' in s) else 'compute' if 'compute' in s else None
 
 
@@ -167,6 +173,7 @@ class Guard:
         self.queued = {}         # command_id -> {'kit_id', 'node', 'label', 'execute_tick'}: deploys awaiting a pass
         self.seen = {}           # assembly_id -> first tick it was seen exposed (tender cycle age)
         self.sites = {}          # label -> site program of the kit it was deployed from (kept across a repack)
+        self.idle = {}           # assembly_id -> consecutive ticks a zero-g factory was seen idle (Z1)
         for k in kits:
             self.kits[k['kit_id']] = dict(k, stow_tick=None)
             self.sites[k.get('label') or k['kit_id']] = k.get('site')
@@ -244,6 +251,7 @@ class Guard:
         if fresh:
             self.pulse_tick = obs['pulse_tick']
             self.asm = {a['assembly_id']: a for a in obs['assemblies'] if a.get('assembly_id')}
+            self.idle = {i: n for i, n in self.idle.items() if i in self.asm}
             for i, a in self.asm.items():
                 h = self.health.setdefault(i, {'h': None, 'tick': None, 'hist': deque(maxlen=16), 'unknown': 0})
                 if isinstance(a.get('health'), (int, float)):
@@ -297,7 +305,7 @@ class Guard:
         # a queued deploy must not land in a node that has just triggered: cancel, and resend until an OK receipt
         for cmd, q in list(self.queued.items()):
             sec = sector_of(q.get('label'))
-            why = node_rules.get(q['node']) or (['R9'] if sec and self.low_price[sec] >= c['price_ticks'] else [])
+            why = node_rules.get(q['node']) or (['R9'] if sec and self.low_price.get(sec, 0) >= c['price_ticks'] else [])
             if why and not q.get('cancel'):
                 q['cancel'] = why
             if not q.get('cancel'):
@@ -351,8 +359,13 @@ class Guard:
             if h['unknown'] >= c['unknown_ticks'] or stale >= c['stale_ticks'] or (bucket and bucket != 'nominal'):
                 rules.append('R8')
             sec = sector_of(label)
-            if sec and self.low_price[sec] >= c['price_ticks']:
+            if sec and self.low_price.get(sec, 0) >= c['price_ticks']:
                 rules.append('R9')
+            if sec == ZEROG:
+                idle = a.get('duty_cycle') == 0 or a.get('flare_active') is True or a.get('in_conjunction') is True
+                self.idle[i] = self.idle.get(i, 0) + 1 if idle else 0
+                if self.idle[i] >= c['idle_ticks'] and a.get('batch_in_progress') is not True:
+                    rules.append('Z1')
             dep = self.deployed.get(label)
             if dep and known and tick - dep['tick'] >= c['receipt_ticks']:
                 if h['h'] < c['deploy_health_after_repair'] and tender:
@@ -550,7 +563,7 @@ class Guard:
             last = self._node(nid)['trigger_tick']
             sec = sector_of(k.get('label'))
             quiet = tick - max(last if last is not None else self.start_tick, self.start_tick)
-            if node_rules.get(nid) or quiet < c['deploy_quiet_ticks'] or (sec and self.low_price[sec] > 0):
+            if node_rules.get(nid) or quiet < c['deploy_quiet_ticks'] or (sec and self.low_price.get(sec, 0) > 0):
                 why.append(f'D1 quiet {quiet}/{c["deploy_quiet_ticks"]} ticks')
             med, debris = self._median_risk(nid), self._node(nid)['debris']
             if debris is None or med is None or len(self._node(nid)['risks']) < c['risk_reads'] \

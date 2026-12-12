@@ -2,30 +2,28 @@
 
     python3 scripts/zerog_factory.py plan                      # full action plan + cost estimate as JSON (no network)
     python3 scripts/zerog_factory.py build                     # dry run: prints the batch, posts nothing
-    python3 scripts/zerog_factory.py build --execute           # register blueprint, build lifter + packed kit, buy fuel + feedstock
+    python3 scripts/zerog_factory.py build --execute           # L1: register blueprint, build packed kit, buy 3 batches of inputs
+    python3 scripts/zerog_factory.py build --new-lifter        # L2-style: also build a lifter and buy its fuel
     python3 scripts/zerog_factory.py launch --lifter asm-N --execute    # refuel, bind programs, launch with the kit + feedstock
     python3 scripts/zerog_factory.py deploy --execute                   # deploy_kit at the factory node
     python3 scripts/zerog_factory.py deploy --factory asm-M --execute   # bind site autonomy + set the recipe
 
-Nothing is posted without --execute. Idempotency keys are fixed, so a re-run cannot double-buy,
-double-build or double-launch. Token from env SPACERACE_API_TOKEN or ~/.spacerace_team_token (never
-printed). The catalog is read from --catalog (default fixtures/v1_catalog.json), never fetched.
+Nothing is posted without --execute, and --execute is refused while spacerace.HOLD is True. Posts go
+through spacerace.client.Client (token handling, 429 retry). Idempotency keys are fixed, so a re-run
+cannot double-buy, double-build or double-launch. The catalog is read from --catalog (default fixtures/v1_catalog.json), never fetched.
 Standard library only; runs on macOS and Linux.
 """
 import argparse
 import json
-import os
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import spacerace  # noqa: E402
 from spacerace import zerog  # noqa: E402
 
-BASE = os.environ.get('SPACERACE_API_URL', 'https://space-race.durableintel.com')
 HOME = 'earth_woomera'
 LIFTER_BLUEPRINT = 'bp_starter_lifter_mk1'
 LIFTER_LABEL = 'zerog-lifter-1'
@@ -43,26 +41,12 @@ KEYS = {'build': 'ancientscience-zerog-build-v1',
         'commission': 'ancientscience-zerog-commission-v1'}
 
 
-def token():
-    tok = os.environ.get('SPACERACE_API_TOKEN')
-    if not tok:
-        tok = (Path.home() / '.spacerace_team_token').read_text().strip()
-    return tok
-
-
-def call(method, path, body=None):
-    req = urllib.request.Request(BASE + path, method=method,
-                                 data=json.dumps(body).encode() if body is not None else None,
-                                 headers={'Authorization': 'Bearer ' + token(), 'Content-Type': 'application/json'})
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            return resp.status, json.loads(resp.read() or b'{}')
-    except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read() or b'{}')
-
-
 def post_actions(key, actions):
-    status, out = call('POST', '/v1/company/actions', {'idempotency_key': key, 'actions': actions})
+    if spacerace.HOLD:
+        raise SystemExit('spacerace.HOLD is True: refusing to post')
+    from spacerace.client import Client
+    status, out = Client().request('POST', '/v1/company/actions',
+                                   json={'idempotency_key': key, 'actions': actions})
     print(f'POST actions {key}: HTTP {status}')
     print(json.dumps(out, indent=1)[:6000])
     return status, out
@@ -85,21 +69,32 @@ def site_source(name):
     return path.read_text()
 
 
+def blueprint(catalog, args):
+    return zerog.factory_blueprint(catalog, battery=args.battery)
+
+
 def cargo_manifest(catalog, args):
-    """Feedstock that rides with the kit: whole runs in the lifter cargo left after the kit."""
-    kit_t = zerog.factory_mass_t(catalog, zerog.factory_blueprint(catalog))
-    spare = max(0.0, round(args.lifter_cargo_t - kit_t, 3))
-    return zerog.feedstock_plan(catalog, args.recipe, spare)
+    """Feedstock that rides with the kit: args.batches whole runs, refused if kit + feed > lifter cargo."""
+    kit_t = zerog.factory_mass_t(catalog, blueprint(catalog, args))
+    per_run = sum(zerog.recipes(catalog)[args.recipe]['inputs'].values())
+    feed_t = round(args.batches * per_run, 3)
+    if kit_t + feed_t > args.lifter_cargo_t + 1e-9:
+        raise SystemExit(f'kit {kit_t} t + {args.batches} batches {feed_t} t exceeds {args.lifter_cargo_t} t')
+    return zerog.feedstock_plan(catalog, args.recipe, feed_t)
 
 
 def build_actions(catalog, args):
     plan = cargo_manifest(catalog, args)
-    actions = [zerog.factory_blueprint(catalog),
-               {'kind': 'build_assembly', 'blueprint_id': LIFTER_BLUEPRINT, 'node_id': HOME, 'label': LIFTER_LABEL},
-               {'kind': 'build_assembly', 'blueprint_id': zerog.BLUEPRINT_NAME, 'node_id': HOME,
-                'label': KIT_LABEL, 'packed': True},
-               {'kind': 'upload_site_autonomy', 'name': args.site_program, 'source': site_source(args.site_program)}]
-    actions += [{'kind': 'spot_trade', 'node_id': 'earth', 'commodity': c, 'delta_tonnes': t} for c, t in FUEL.items()]
+    actions = [blueprint(catalog, args)]
+    if args.new_lifter:  # L1 flies the already-built, already-fuelled zerog-lifter-1
+        actions.append({'kind': 'build_assembly', 'blueprint_id': LIFTER_BLUEPRINT, 'node_id': HOME,
+                        'label': LIFTER_LABEL})
+    actions += [{'kind': 'build_assembly', 'blueprint_id': zerog.BLUEPRINT_NAME, 'node_id': HOME,
+                 'label': KIT_LABEL, 'packed': True},
+                {'kind': 'upload_site_autonomy', 'name': args.site_program, 'source': site_source(args.site_program)}]
+    if args.new_lifter:
+        actions += [{'kind': 'spot_trade', 'node_id': 'earth', 'commodity': c, 'delta_tonnes': t}
+                    for c, t in FUEL.items()]
     if plan['runs'] > 0:
         actions += zerog.feedstock_order(catalog, args.recipe, plan['payload_t'])
     return actions
@@ -137,7 +132,7 @@ def commission_actions(catalog, args):
 
 def plan(catalog, args):
     macro = catalog.get('macro_economy')
-    bp = zerog.factory_blueprint(catalog)
+    bp = blueprint(catalog, args)
     ride = cargo_manifest(catalog, args)
     full = zerog.feedstock_plan(catalog, args.recipe, args.payload_t)
     ride_cost = zerog.feedstock_cost(catalog, zerog.feedstock_order(catalog, args.recipe, ride['payload_t']))
@@ -146,6 +141,7 @@ def plan(catalog, args):
     product, out_t = next(iter(full['outputs_t'].items()))
     revenue = out_t * zerog.export_price(catalog, product, macro, extra_supply_t=out_t)
     kit_cost = zerog.factory_build_cost(catalog, bp, HOME)
+    lifter_usd = LIFTER_BUILD_USD + FUEL_USD if args.new_lifter else 0.0
     steps = [('build', KEYS['build'], build_actions), ('launch', KEYS['launch'], launch_actions),
              ('deploy', KEYS['deploy'], deploy_actions), ('commission', KEYS['commission'], commission_actions)]
     args.lifter = args.lifter or '<lifter asm id from build receipt>'
@@ -169,9 +165,9 @@ def plan(catalog, args):
             'not_included': 'reentry capsule build and flight (programs/reentry_v1.py)',
         },
         'cost_estimate_usd': {
-            'factory_kit': kit_cost, 'lifter': LIFTER_BUILD_USD, 'fuel': FUEL_USD,
+            'factory_kit': kit_cost, 'lifter_and_fuel': lifter_usd,
             'feedstock_with_kit': ride_cost,
-            'total_first_flight': round(kit_cost + LIFTER_BUILD_USD + FUEL_USD + ride_cost, 2),
+            'total_first_flight': round(kit_cost + lifter_usd + ride_cost, 2),
         },
         'steps': [{'step': name, 'idempotency_key': key, 'actions': redact(fn(catalog, args))}
                   for name, key, fn in steps],
@@ -183,7 +179,10 @@ def main(argv=None):
     p.add_argument('command', nargs='?', default='plan', choices=['plan', 'build', 'launch', 'deploy'])
     p.add_argument('--execute', action='store_true', help='POST the batch (default: print it only)')
     p.add_argument('--catalog', default=str(ROOT / 'fixtures' / 'v1_catalog.json'))
-    p.add_argument('--recipe', default=None, help='default: zerog.best_recipe')
+    p.add_argument('--recipe', default=zerog.DEFAULT_RECIPE)
+    p.add_argument('--batches', type=int, default=zerog.L1_BATCHES, help='recipe runs of inputs riding with the kit')
+    p.add_argument('--battery', action='store_true', help='add a battery_bank to the factory (costs ~a batch)')
+    p.add_argument('--new-lifter', action='store_true', help='build a new lifter and buy its fuel in the build step')
     p.add_argument('--node', default=zerog.FACTORY_NODE)
     p.add_argument('--payload-t', type=float, default=zerog.PAYLOAD_T, help='feedstock per resupply flight')
     p.add_argument('--lifter-cargo-t', type=float, default=LIFTER_CARGO_T)
@@ -194,8 +193,8 @@ def main(argv=None):
     args = p.parse_args(argv)
     with open(args.catalog) as f:
         catalog = json.load(f)
-    if args.recipe is None:
-        args.recipe = zerog.best_recipe(catalog, catalog.get('macro_economy'))['recipe_id']
+    if args.execute and spacerace.HOLD:
+        raise SystemExit('spacerace.HOLD is True: --execute refused (dry run without it)')
 
     if args.command == 'plan':
         print(json.dumps(plan(catalog, args), indent=1))
