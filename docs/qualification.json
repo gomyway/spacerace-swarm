@@ -300,6 +300,20 @@
       "fee_usd": 750,
       "commit": "691276f",
       "notes": "run by Pramod's session 2026-12-12 ~13:55 PT (issue #5, approved by Leo); no vm_fault on any of 72 ticks; thermal ramp held duty 0.30-0.55 (bus 350 K, env 385 K), 0 overheat: legitimate, low output"
+    },
+    {
+      "program": "beam_site_v1b",
+      "scenario": "cme_storm",
+      "seed": 42,
+      "survived": true,
+      "final_health": 0.98,
+      "min_health": 0.98,
+      "overheat_ticks": 0,
+      "brownout_ticks": 0,
+      "avg_duty": 0.44,
+      "fee_usd": 750,
+      "commit": "691276f",
+      "notes": "Leo's agent 2026-12-12 ~14:10 PT (approved by Leo): no vm_fault, bus 251-288 K, battery 850 kWh at end. Uploaded as edge-42686 (tick 4474, $0)."
     }
   ]
 }
