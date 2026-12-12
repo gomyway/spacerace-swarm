@@ -38,6 +38,7 @@ class BeamSite(unittest.TestCase):
         # v1e's leak rule: a loop under 200 kPa is isolated onto the other (2 = loop_b, 1 = loop_a)
         self.assertEqual(vmcheck.run(SRC, 'step_site', {'loop_a_kpa': 190.0, 'loop_b_kpa': 250.0}, {})['coolant_loop'], 2)
         self.assertEqual(vmcheck.run(SRC, 'step_site', {'loop_a_kpa': 250.0, 'loop_b_kpa': 150.0}, {})['coolant_loop'], 1)
+        self.assertEqual(vmcheck.run(SRC, 'step_site', {'loop_a_kpa': 0.0, 'loop_b_kpa': 250.0}, {})['coolant_loop'], 2)  # drained
         # dark tick (4 lit / 2 dark in LEO, 170 kWh): transmitters off, no beaming-as-heater, repair only below 0.75
         dark = {'solar_flux': 0.0, 'bus_temp_k': 250.0, 'health': 0.85, 'battery_pct': 70.0}
         cmd = vmcheck.run(SRC, 'step_site', dark, {})

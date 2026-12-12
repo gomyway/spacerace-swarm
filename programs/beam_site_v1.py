@@ -27,8 +27,12 @@ def step_site(telem, mem):
     flux = telem.get('solar_flux')
     dark = flux != None and flux < 0.05  # missing flux = assume lit (site telem may lack generation fields)
 
-    la = telem.get('loop_a_kpa') or 250.0
-    lb = telem.get('loop_b_kpa') or 250.0
+    la = telem.get('loop_a_kpa')
+    if la == None:
+        la = 250.0  # not `or`: 0 kPa is a fully drained loop, not a missing reading
+    lb = telem.get('loop_b_kpa')
+    if lb == None:
+        lb = 250.0
     loop = 3
     if la < 200.0 and lb >= 200.0:
         loop = 2
