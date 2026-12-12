@@ -143,6 +143,13 @@ RESOURCES = {
 }
 P_KILL = 0.002                # est. destruction per active tick with spike-stowing (STRATEGY: 0.1-0.3 %, 95 % <= 0.5 %)
 HIT_SHARE = 0.2               # est. share of a node's recent_impacts that would land on one of our craft
+# Pessimistic inputs for edge_pess_usd (docs/AUTOPILOT.md section 5, est.): kill rate x2, active fraction x0.7,
+# rival supply growth x2 plus one more +37 % supply step, launch success 0.95 (a failure loses kit and lifter).
+STRESS = dict(kill=2.0, active=0.7, grow=2.0, supply_step=1.37, launch_ok=0.95)
+# Long-run infrastructure (infra_value_usd, est.). The model treats a stowed kit as frozen at book and not exposed
+# (kit-38028: flat for 150+ ticks), so stowed infrastructure keeps its book to the score tick.
+TENDER_KIT = 120_000          # est.: tender kit-38659 book before APPRAISE (bought; tender launch cost is lifter-2 + fuel)
+LIFTER_HULL = 181_000         # est.: lifter-2 price without fuel (preflight.py); NEV of a spent lifter stowed, not scrapped
 CHUNK = 10                    # appraise() steps this many ticks at once; tests hold it to the per-tick reference
 
 
@@ -213,15 +220,11 @@ def _flow(sec, units, ours, left, a, lam, w, grow, book, tender, chunk):
     return rev, repair, h, alive, t * a
 
 
-def appraise(snap, hist, resource, node, lifter_paid=False, tender=False, ours_in_sector=0.0, chunk=CHUNK):
-    """Expected NEV change at match end from launching for `resource` to `node`.
-    Synergies: a paid lifter (marginal cash), a tender at the node (repair instead of wear), and our own supply already
-    selling into the sector (cannibalization)."""
-    r = RESOURCES[resource]
-    name = (resource if node == '-' else f'{resource} to {node}') + (' (lifter paid)' if lifter_paid else '') + (' +tender' if tender else '')
-    if r['kind'] == 'none':
-        return dict(name=name, feasible=False, cash_usd=None, nev_delta_usd=None, note=r['why'])
-    sec, n = snap['macro'][resource], snap['nodes'].get(node, {})
+def _inputs(snap, hist, resource, node, tender, stress=False):
+    """(sector, ticks left, allowed risk, active fraction, kill rate, wear/tick, supply growth, kit book) for appraise().
+    stress: the pessimistic case of docs/AUTOPILOT.md section 5 (STRESS); the guard's ceiling stays at today's price."""
+    r, n = RESOURCES[resource], snap['nodes'].get(node, {})
+    sec = snap['macro'][resource]
     left = max(0, TICKS_TOTAL - snap['tick'])
     # Allowed risk = the lower of the guard's 45 % hard cap and the break-even ceiling at today's price.
     ceiling = max_risk(snap, hist, resource, node, tender) if r['kind'] == 'flow' else WINDOW_RISK
@@ -230,7 +233,21 @@ def appraise(snap, hist, resource, node, lifter_paid=False, tender=False, ours_i
     lam = hist.hit_rate(node)
     w = wear(min(n.get('collision_risk_pct', 100.0), allowed))  # deployed only while risk <= allowed
     grow = max(0.0, hist.slope('supply', resource))
-    book = r['kit'] * APPRAISE
+    if stress:
+        sec = dict(sec, tick_world_supply=sec['tick_world_supply'] * STRESS['supply_step'])
+        a, lam, grow = a * STRESS['active'], lam * STRESS['kill'], grow * STRESS['grow']
+    return sec, left, allowed, a, lam, w, grow, r['kit'] * APPRAISE
+
+
+def appraise(snap, hist, resource, node, lifter_paid=False, tender=False, ours_in_sector=0.0, chunk=CHUNK, stress=False):
+    """Expected NEV change at match end from launching for `resource` to `node`.
+    Synergies: a paid lifter (marginal cash), a tender at the node (repair instead of wear), and our own supply already
+    selling into the sector (cannibalization). Adds edge_pess_usd: the same NEV delta under STRESS (never above the mean)."""
+    r = RESOURCES[resource]
+    name = (resource if node == '-' else f'{resource} to {node}') + (' (lifter paid)' if lifter_paid else '') + (' +tender' if tender else '')
+    if r['kind'] == 'none':
+        return dict(name=name, feasible=False, cash_usd=None, nev_delta_usd=None, edge_pess_usd=None, note=r['why'])
+    sec, left, allowed, a, lam, w, grow, book = _inputs(snap, hist, resource, node, tender, stress)
     cash = r['kit'] + STANDS + (0 if lifter_paid else LIFTER_FUEL) + r.get('extra_cash', 0)
     if r['kind'] == 'lump':
         # Factory runs ~exposed_ticks, then stows (value kept); the capsule brings the cargo home once.
@@ -248,7 +265,11 @@ def appraise(snap, hist, resource, node, lifter_paid=False, tender=False, ours_i
     if r['kind'] == 'flow' and rev - repair + equip < book:
         # The guard keeps a kit stowed when deploying loses NEV: launched, packed, value frozen at book.
         rev, repair, equip, alive, active, policy = 0.0, 0.0, book, 1.0, 0, 'stay stowed (deploying loses NEV)'
-    return dict(name=name, feasible=True, policy=policy, cash_usd=round(cash), nev_delta_usd=round(rev - repair + equip - cash),
+    if stress:  # a failed launch loses kit and lifter: only cash is spent
+        return round(STRESS['launch_ok'] * (rev - repair + equip) - cash)
+    nev = round(rev - repair + equip - cash)
+    pess = min(nev, appraise(snap, hist, resource, node, lifter_paid, tender, ours_in_sector, chunk, stress=True))
+    return dict(name=name, feasible=True, policy=policy, cash_usd=round(cash), nev_delta_usd=nev, edge_pess_usd=pess,
                 revenue_usd=round(rev), equipment_end_usd=round(equip), p_survive=round(alive, 3),
                 active_frac=round(a, 2), allowed_risk_pct=round(allowed, 1), active_ticks=round(active), deploy_rule_usd_per_tick=per_tick,
                 note=f'hit {lam * 1000:.1f}/1000 ticks, wear {w:.4f}/tick, rival supply +{grow:.2f}/tick')
@@ -281,6 +302,41 @@ def risk_ceilings(snap, hist):
     return out
 
 
+FLOW_LABELS = {'compute': 'orbital_compute', 'beam': 'beamed_energy'}
+
+
+def tender_savings(snap, hist, node, assets):
+    """Expected NEV a tender at `node` adds to our flow kits already there, to the score tick: per kit, its appraisal
+    with a tender (repair at REPAIR_PARTS_FRAC instead of wear, no 0.80 stow) minus without one (wears to the stow).
+    Same cash on both sides, so the gap is avoided wear plus the extra earning ticks, net of repair parts. est.: the kit
+    is appraised from full health; a worn kit is closer to its stow, so this understates the gain. The row's own kit
+    is excluded: its nev_delta already has it."""
+    total = 0.0
+    for x in assets:
+        lab, h = str(x.get('label', '')).lower(), x.get('health')
+        res = next((v for k, v in FLOW_LABELS.items() if k in lab), None)
+        if res is None or x.get('node_id') != node or (h is not None and h <= WRECK) or 'tender' in lab:
+            continue
+        gain = (appraise(snap, hist, res, node, True, True)['nev_delta_usd']
+                - appraise(snap, hist, res, node, True, False)['nev_delta_usd'])
+        total += max(0, gain)
+    return total
+
+
+def infra_value(snap, hist, o, node, lifter_paid, tender, assets):
+    """infra_value_usd (est.): NEV the reusable infrastructure of a row adds beyond its own mission, to the score tick.
+    +tender rows: the gain on our other flow kits at the node (tender_savings), plus the tender's own book (stowed between repairs),
+    counted only when some flow kit can use the tender. Rows that build a new lifter: the spent lifter stowed instead of
+    scrapped keeps LIFTER_HULL x APPRAISE when the launch succeeds."""
+    if not o['feasible'] or TICKS_TOTAL - snap['tick'] <= 0:
+        return 0
+    v = 0.0 if lifter_paid else LIFTER_HULL * APPRAISE * STRESS['launch_ok']
+    if tender:
+        save = tender_savings(snap, hist, node, assets)
+        v += save + TENDER_KIT * APPRAISE if save > 0 else 0.0
+    return round(v)
+
+
 def appraisals(snap, hist, assets):
     """Every launch candidate for the four resources, with synergies read from our own assets (free stream pulse)."""
     lifter = any('lifter' in str(x.get('label', '')).lower() and str(x.get('node_id', '')).startswith('earth')
@@ -290,12 +346,13 @@ def appraisals(snap, hist, assets):
     out = []
     for res in RESOURCES:
         if RESOURCES[res]['kind'] == 'none':
-            out.append(appraise(snap, hist, res, '-'))
+            out.append(dict(appraise(snap, hist, res, '-'), infra_value_usd=0))
             continue
         for node in ('leo_return', 'leo_freeflyer'):
             for paid in sorted({False, lifter}):
                 for ten in ((False, True) if RESOURCES[res]['kind'] == 'flow' else (False,)):  # +tender rows show the synergy even before one is up
                     o = appraise(snap, hist, res, node, paid, ten)
+                    o['infra_value_usd'] = infra_value(snap, hist, o, node, paid, ten, assets)
                     if ten and node not in tenders:
                         o['name'] += ' (needs a tender launch first)'
                     out.append(o)

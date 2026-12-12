@@ -12,9 +12,13 @@ It decides; it does not duplicate the operators that already exist:
   gate below. It becomes a proposal unless HOLD is off, --auto-paid is given, AND data/autopilot/approvals.json grants
   that command with a spend cap: the team's standing approval, written by a human. Then it runs the existing,
   preflighted script (tender_mission.py / fly.py), which refuses again under HOLD.
-Gates for any paid step: NEV appraisal > MIN_EDGE; cash after spend >= CASH_FLOOR; spend <= MAX_SPEND_FRAC of cash;
-NEV drawdown from its peak < DRAWDOWN_STOP (else "defend": no new spend, stow everything exposed); node inside the
-window now (risk <= allowed, debris <= 4 t); one paid step per COOLDOWN ticks.
+Gates for any paid step (risk posture after tick 4900: break-even and infrastructure accepted, ruin never):
+edge >= MIN_EDGE (0) or edge + infra_value_usd >= 0 (advisory only for the 'beam_pair' Leo ordered once it is approved);
+worst-case loss (spend - 5 % of the new book) <= 20 % NEV; off-Earth book after the step <= 35 % NEV; cash after
+spend >= CASH_FLOOR; spend <= MAX_SPEND_FRAC of cash; NEV drawdown from its peak < DRAWDOWN_STOP (else "defend");
+Leo's launch window; one paid step per COOLDOWN ticks; a step recorded done in state.json never runs again.
+Missions start with scripts/preflight.py (exit 1 stops before any paid build). zero-g / mining / RFP opportunities from
+scripts/opportunities.py are listed in decision['proposals'] and never executed.
 Free reads only (profit_watch.FREE); never posts to the game itself.
 
 Unattended running (21-agent autonomy review + issue #5, tick ~4300):
@@ -53,7 +57,7 @@ import profit_watch as pw  # noqa: E402
 CASH_FLOOR = 1_500_000
 MAX_SPEND_FRAC = 0.30
 DRAWDOWN_STOP = 0.10          # NEV 10 % below its peak -> defend
-MIN_EDGE = 25_000             # appraisal must beat model noise
+MIN_EDGE = 0                  # break-even accepted (risk posture after tick 4900); infra value may cover a deficit
 COOLDOWN = 120                # ticks between paid steps (one mission in flight at a time)
 POLL_S = 10.0
 WINDOW_READS = 10             # preflight: median of 10 reads
@@ -73,16 +77,36 @@ LAUNCH_WINDOW_RISK = 50.0     # Leo's tiebreak (issue #5, 22:20Z): launch on the
                               # the appraisal and the break-even rule are advisory, logged and alerted, not gates
 AP_TAG = 'ap1'                # labels the autopilot's own missions create (fly.py --tag)
 GUARD_BACKOFF_S = 60.0        # a guard that exits within 10 s (lock held elsewhere, bad args) is retried after this
-# Live commands per step, run in order only under a standing approval (each script re-checks HOLD and preflight).
-# fly.py sends unless --dry; tender_mission.py needs --execute --ok. Never fly.py status (metered).
-MISSIONS = {
-    'tender': [['python3', 'scripts/tender_mission.py', '--execute', '--ok']],
-    'beamed_energy': [['python3', 'scripts/fly.py', 'build', '--kit', 'beam', '--lifter', 'zerog-lifter-1', '--tag', 'ap1'],
-                      ['python3', 'scripts/fly.py', 'launch', '--kit', 'beam', '--lifter', 'zerog-lifter-1', '--tag', 'ap1']],
-    # fly.py refuses a live bind without the edge-* id; act() appends --site beam_site_v1b --site-id from the approval.
-    'zero_g_manufacturing': None,   # docs/ZEROG.md: unknowns U1-U5 open; proposal only
-    'orbital_compute': None,        # saturated; proposal only if it ever appraises positive
-}
+MISSION_TIMEOUT_S = 1800      # G10: preflight + 8 scrubs + a 600 s arrival wait
+MAX_LOSS_FRAC = 0.20          # ruin: worst-case loss of one step (spend - WRECK x new book) <= 20 % of NEV
+MAX_BOOK_FRAC = 0.35          # ruin: off-Earth book at risk after the step <= 35 % of NEV
+# Steps the flight scripts can run. Every paid build is preceded by its preflight (G1b), which exits 1 on FAIL, so act()
+# stops before money moves. fly.py sends unless --dry; tender_mission.py needs --execute --ok. Never fly.py status.
+STEPS = ('beamed_energy', 'tender', 'beam_pair')
+COVERS = {'beam_pair': ('beam_pair', 'beamed_energy', 'tender')}   # a done pair also completes its parts
+TENDER_SITE = 'compute_site_v2'  # tender_mission.py's default --site (edge-41631)
+# ponytail: the tender kit's book is unknown (bought, not in RESOURCES); counted 0 in W and exposure.
+
+
+def mission_cmds(step, node='leo_return', site_id=''):
+    """Commands for a step, in Leo's order (beam first on zerog-lifter-1, then the tender on a new lifter-2)."""
+    def pf(kit, site):
+        return ['python3', 'scripts/preflight.py', '--kit', kit, '--dest', node, '--site', site]
+    fly = ['--kit', 'beam', '--lifter', 'zerog-lifter-1', '--tag', AP_TAG, '--dest', node,
+           '--site', 'beam_site_v1b', '--site-id', site_id]
+    beam = [pf('beam', 'beam_site_v1b'), ['python3', 'scripts/fly.py', 'build'] + fly, ['python3', 'scripts/fly.py', 'launch'] + fly]
+    tender = [pf('tender', TENDER_SITE), ['python3', 'scripts/tender_mission.py', '--execute', '--ok', '--build-lifter', '--dest', node]]
+    return {'beamed_energy': beam, 'tender': tender, 'beam_pair': beam + tender}.get(step)
+
+
+def guard_kits(step, node, site_id):
+    """G7: guard_v2 arg pairs for the kits a finished step put in orbit."""
+    out = []
+    if step in ('beamed_energy', 'beam_pair'):
+        out.append(['--kit', 'beam-kit-%s:%s:%s:1.0:beam-%s' % (AP_TAG, node, site_id, AP_TAG)])
+    if step in ('tender', 'beam_pair'):
+        out.append(['--tender-parts-t', '1.6'])
+    return out
 
 
 def window(hist, node, allowed):
@@ -107,7 +131,19 @@ def inputs_for_sale(orderbook):
     return sorted({o.get('commodity') for o in orders if o.get('side') == 'sell' and o.get('commodity') in ZERO_G_INPUTS})
 
 
-def decide(snap, hist, assets, state, score_tick=10_080, stopped=False, grants=None):
+def proposals(snap, orderbook):
+    """Zero-g / mining / RFP opportunities from scripts/opportunities.py: listed for a human, never executed."""
+    try:
+        from opportunities import opportunities
+        out = opportunities(snap, orderbook or {}, snap.get('rfps', []))
+    except ImportError:
+        return []
+    except Exception as e:  # a broken scanner must not stop the loop
+        return [{'kind': 'error', 'title': 'opportunities failed', 'why': repr(e), 'action': 'propose'}]
+    return [dict(p, action='propose') for p in out or [] if isinstance(p, dict)]
+
+
+def decide(snap, hist, assets, state, score_tick=10_080, stopped=False, grants=None, orderbook=None):
     """Pure: returns (policy, decision) from one free snapshot. state carries peak NEV and the last paid tick."""
     tick = snap['tick']
     nev = snap['whoami'].get('net_economic_value', 0.0)
@@ -138,20 +174,37 @@ def decide(snap, hist, assets, state, score_tick=10_080, stopped=False, grants=N
 
     blocked = []
     choice = None
+    done = state.get('missions', {})
+    off_earth = snap['whoami'].get('physical_off_earth_assets_value', 0.0) or 0.0
     for o in pw.appraisals(snap, hist, assets):
         if not o['feasible'] or o['nev_delta_usd'] is None:
             continue
         why = []
         needs_tender = 'needs a tender launch first' in o['name']
+        res = o['name'].split(' to ')[0]
+        node = o['name'].split(' to ')[-1].split(' ')[0]
+        step = ('beam_pair' if res == 'beamed_energy' else 'tender') if needs_tender else res
         edge = o['nev_delta_usd'] - (LIFTER_BOOK if '(lifter paid)' in o['name'] else 0) - (TENDER_LAUNCH if needs_tender else 0)
         spend = o['cash_usd'] + (TENDER_LAUNCH if needs_tender else 0)
-        o = dict(o, edge_usd=edge, spend_usd=spend)
-        advisory = []  # Leo's tiebreak: these are reported, not gates
-        if edge <= MIN_EDGE:
-            advisory.append(f"NEV edge {edge:+,} <= {MIN_EDGE:,} (after lifter book / tender launch)")
+        infra = o.get('infra_value_usd') or 0.0
+        book = pw.RESOURCES.get(res, {}).get('kit', 0) * pw.APPRAISE
+        loss = spend - pw.WRECK * book
+        o = dict(o, edge_usd=edge, spend_usd=spend, worst_loss_usd=round(loss), book_after_usd=round(off_earth + book))
+        advisory = []  # reported, not gates
+        if not (edge >= MIN_EDGE or (infra > 0 and edge + infra >= 0)):
+            msg = f"NEV edge {edge:+,} < {MIN_EDGE:,}" + (f" even with infra value {infra:+,.0f}" if infra else '')
+            # Leo's tiebreak: the beam pair he ordered flies on the window alone once he has approved it.
+            if step == 'beam_pair' and grant_ok((grants or {}).get('beam_pair'), spend, tick):
+                advisory.append(msg + ' (beam pair approved: Leo\'s tiebreak)')
+            else:
+                why.append(msg)
         if o.get('deploy_rule_usd_per_tick') is not None and o['deploy_rule_usd_per_tick'] <= 0:
             advisory.append(f"price under break-even ({o['deploy_rule_usd_per_tick']}/tick): guard may not deploy "
                             f"unless approvals.json sets beam_floor")
+        if loss > MAX_LOSS_FRAC * nev:
+            why.append(f"worst-case loss ${loss:,.0f} > {MAX_LOSS_FRAC:.0%} of NEV")
+        if off_earth + book > MAX_BOOK_FRAC * nev:
+            why.append(f"off-Earth book after the step ${off_earth + book:,.0f} > {MAX_BOOK_FRAC:.0%} of NEV")
         if cash - spend < CASH_FLOOR:
             why.append(f"cash after ${cash - spend:,.0f} < floor")
         if spend > MAX_SPEND_FRAC * cash:
@@ -160,7 +213,6 @@ def decide(snap, hist, assets, state, score_tick=10_080, stopped=False, grants=N
             why.append(f'mode {mode}' + (f' (drawdown {drawdown:.0%})' if mode == 'defend' else ''))
         if left < MIN_TICKS_LEFT:
             why.append(f'{left} ticks to the score < {MIN_TICKS_LEFT}')
-        node = o['name'].split(' to ')[-1].split(' ')[0]
         if not nodes.get(node, {}).get('launch_window_open', False):
             why.append(f'{node} outside the launch window (median <= {LAUNCH_WINDOW_RISK:.0f} %, debris <= 4 t, 20 quiet ticks)')
         if pad_foreign(assets):
@@ -172,18 +224,22 @@ def decide(snap, hist, assets, state, score_tick=10_080, stopped=False, grants=N
             why.append(f'no verified flight path to {node}')
         if tick - state.get('last_paid', -10 ** 9) < COOLDOWN:
             why.append('cooldown')
-        if needs_tender:
+        if step == 'beam_pair' and '(lifter paid)' not in o['name']:
+            why.append('the beam pair flies on zerog-lifter-1, which is not on the pad')
+        if done.get(step):
+            why.append(f'step {step} already {done[step]} (never re-run; clear state.json missions to redo)')
+        if step == 'tender' and needs_tender:
             why.append('tender first')
             if not why[:-1]:
-                choice = choice or dict(o, step='tender', mission=MISSIONS['tender'])
+                choice = choice or dict(o, step='tender', mission=mission_cmds('tender', node))
         if not why:
-            res = o['name'].split(' to ')[0]
-            choice = choice or dict(o, step=res, mission=MISSIONS.get(res))
+            choice = choice or dict(o, step=step, mission=mission_cmds(step, node))
         if not why and advisory and choice is not None and choice['name'] == o['name']:
             choice['advisory'] = advisory
-        blocked.append({'name': o['name'], 'nev': o['nev_delta_usd'], 'edge': edge, 'why': why, 'advisory': advisory})
+        blocked.append({'name': o['name'], 'step': step, 'nev': o['nev_delta_usd'], 'edge': edge, 'infra': infra,
+                        'worst_loss': round(loss), 'why': why, 'advisory': advisory})
     decision = {'tick': tick, 'mode': mode, 'action': 'hold' if not choice else 'propose',
-                'choice': choice, 'top_blocked': blocked[:5]}
+                'choice': choice, 'top_blocked': blocked[:5], 'proposals': proposals(snap, orderbook)}
     return policy, decision
 
 
@@ -206,6 +262,14 @@ class GuardSupervisor:
     def command(self, floor, deploy):
         cmd = ['python3', 'scripts/guard_v2.py', '--operator', 'autopilot', '--price-floor', 'beam=%.0f' % floor] + self.extra
         return cmd + (['--allow-deploy'] if deploy else [])
+
+    def add(self, pairs):
+        """G7: new kit args after a mission; stop the child once so the next step() restarts it with them."""
+        new = [x for p in pairs if not any(self.extra[i:i + len(p)] == list(p) for i in range(len(self.extra))) for x in p]
+        if new:
+            self.extra += new
+            self._stop()
+        return bool(new)
 
     def _stop(self):
         if self.child is not None and self.child.poll() is None:
@@ -277,44 +341,65 @@ def grants(path=None):
         return {}
 
 
-def approved(step, cost, tick=None, path=None):
-    g = grants(path).get(step)
+def grant_ok(g, cost, tick=None):
+    """A standing approval covers this spend and has not expired."""
     if not isinstance(g, dict) or cost > g.get('max_usd', 0):
         return False
     return tick is None or g.get('until_tick') is None or tick <= g['until_tick']
 
 
-def act(decision, state, auto_paid):
+def approved(step, cost, tick=None, path=None):
+    return grant_ok(grants(path).get(step), cost, tick)
+
+
+def act(decision, state, auto_paid, grants_=None):
     import spacerace
     c = decision.get('choice')
-    if not c or not c.get('mission'):
+    if not c or c.get('step') not in STEPS:
         return 'proposal only'
     if os.path.exists(STOP) or decision.get('mode') != 'normal':
         return 'proposal (data/STOP or mode %s)' % decision.get('mode')
-    if spacerace.HOLD or not auto_paid or not approved(c['step'], c.get('spend_usd', c['cash_usd']), decision['tick']):
+    spend = c.get('spend_usd', c['cash_usd'])
+    g = grants() if grants_ is None else grants_
+    if spacerace.HOLD or not auto_paid or not grant_ok(g.get(c['step']), spend, decision['tick']):
         return 'proposal (HOLD on, no --auto-paid, or no standing approval)'
-    mission = [list(cmd) for cmd in c['mission']]
-    if c['step'] == 'beamed_energy':
-        site_id = grants()[c['step']].get('site_id', '')
-        if not str(site_id).startswith('edge-'):
-            return 'proposal (beam approval has no edge-* site_id)'
-        mission = [cmd + ['--site', 'beam_site_v1b', '--site-id', site_id] for cmd in mission]
+    if state.get('missions', {}).get(c['step']) or state.get('mission_unknown'):
+        return 'proposal (step already run or last mission unknown)'
+    node = c['name'].split(' to ')[-1].split(' ')[0]
+    site_id = str(g[c['step']].get('site_id', ''))
+    if c['step'] != 'tender' and not site_id.startswith('edge-'):
+        return 'proposal (beam approval has no edge-* site_id)'
+    mission = mission_cmds(c['step'], node, site_id)
     state['last_paid'] = decision['tick']  # set before running: a crash mid-mission must not retry it next poll
     # G1: an approved spend lowers NEV at once (cash out, kit on the pad is not off-Earth value). Lower the peak by it,
     # so our own mission does not trip 'defend'; the peak rises again when the asset counts in orbit.
-    state['peak'] = state.get('peak', 0.0) - c.get('spend_usd', c['cash_usd'])
+    state['peak'] = state.get('peak', 0.0) - spend
     save_state(state)
+    paid = False  # has a paid command run? Before that, a stop costs nothing and the step may run again later
     for cmd in mission:
-        try:
-            r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=900)
-        except subprocess.TimeoutExpired:
-            state['mission_unknown'] = 'timeout: ' + ' '.join(cmd)  # never retried automatically: check receipts
+        pays, why = 'preflight.py' not in cmd[1], None
+        if os.path.exists(STOP):  # G9e: STOP is checked between commands, not only between polls
+            pays, why = False, 'data/STOP before ' + ' '.join(cmd)
+        else:
+            try:
+                r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=MISSION_TIMEOUT_S)
+                if r.returncode != 0:
+                    why = f'exit {r.returncode}: ' + ' '.join(cmd) + ': ' + (r.stderr or '')[-300:]
+            except subprocess.TimeoutExpired:
+                why = 'timeout: ' + ' '.join(cmd)
+        if why and not (paid or pays):
+            state['peak'] += spend   # nothing was bought: undo G1
             save_state(state)
-            return 'UNKNOWN (timeout, check receipts): ' + ' '.join(cmd)
-        if r.returncode != 0:
-            state['mission_unknown'] = f'exit {r.returncode}: ' + ' '.join(cmd)
+            return 'stopped before any paid command (%s); may run again after cooldown' % why
+        if why:
+            state['mission_unknown'] = why  # never retried automatically: check receipts
             save_state(state)
-            return f'stopped: {" ".join(cmd)} -> exit {r.returncode}: {r.stderr[-300:]}'
+            return 'UNKNOWN, check receipts: ' + why
+        paid = paid or pays
+    state.setdefault('missions', {}).update({s: 'done' for s in COVERS.get(c['step'], (c['step'],))})
+    kits = state.setdefault('guard_kits', [])
+    kits += [k for k in guard_kits(c['step'], node, site_id) if k not in kits]
+    save_state(state)
     return 'ran ' + ' && '.join(' '.join(cmd) for cmd in mission)
 
 
@@ -362,14 +447,18 @@ def main():
             snap = pw.snapshot(client)
             hist.add(snap)
             assets = pw.assets_from_stream(client)
-            policy, decision = decide(snap, hist, assets, state, a.score_tick, os.path.exists(STOP), grants())
             try:
-                decision['zero_g_inputs_for_sale'] = inputs_for_sale(pw.get(client, '/v1/market/orderbook'))
+                book, inputs = pw.get(client, '/v1/market/orderbook'), None
+                inputs = inputs_for_sale(book)
             except Exception as e:  # watcher only
-                decision['zero_g_inputs_for_sale'] = 'unknown: %r' % e
+                book, inputs = None, 'unknown: %r' % e
+            policy, decision = decide(snap, hist, assets, state, a.score_tick, os.path.exists(STOP), grants(), book)
+            decision['zero_g_inputs_for_sale'] = inputs
             decision['result'] = act(decision, state, a.auto_paid)
             if sup is not None:
                 import spacerace
+                if sup.add(state.get('guard_kits', [])):  # G7: the kits a mission put up reach the guard
+                    decision['guard_kits'] = sup.extra
                 floor, deploy = guard_inputs(policy, hist, assets, grants(), spacerace.HOLD, os.path.exists(STOP))
                 decision['guard'] = sup.step(floor, deploy)
             save_state(state)
@@ -377,7 +466,8 @@ def main():
                 f.write('%d %d\n' % (snap['tick'], int(time.time())))
             now = {'mode': decision['mode'], 'action': decision['action'],
                    'choice': (decision.get('choice') or {}).get('name'), 'inputs': decision['zero_g_inputs_for_sale'],
-                   'open': sorted(k for k, n in policy['nodes'].items() if n['window_open'])}
+                   'open': sorted(k for k, n in policy['nodes'].items() if n['window_open']),
+                   'proposals': sorted(str(p.get('title')) for p in decision['proposals'])}
             for k, v in now.items():
                 if k in seen and seen[k] != v:
                     alert(f'{k}: {seen[k]} -> {v} (tick {snap["tick"]})')
